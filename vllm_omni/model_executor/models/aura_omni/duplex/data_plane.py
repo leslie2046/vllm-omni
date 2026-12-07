@@ -294,6 +294,8 @@ class AuraDataPlaneSession(DuplexDataPlane):
             # reason/listen_source ride the existing channel listen payload;
             # model_listen must stay True so reason!=model_listen does not
             # flip the boolean (model_channel._on_model_listen).
+            # An ASR backchannel never opened a Thinker history turn.
+            context_update = {} if listen_source == "interruption_backchannel" else {"model_context_text": SILENT_TEXT}
             yield _event(
                 stage_role="thinker",
                 is_listen=True,
@@ -301,13 +303,13 @@ class AuraDataPlaneSession(DuplexDataPlane):
                 text="",
                 end_of_turn=True,
                 silent=True,
-                model_context_text=SILENT_TEXT,
                 reason=listen_source,
                 listen_source=listen_source,
                 model_listen=True,
                 # Prewarm already reserved Stage2/3 on Stage0 submit. Silent
                 # short-circuit never feeds codec chunks; abort frees those seats.
                 abort_data_plane_request=True,
+                **context_update,
             )
             state.terminal = True
             return

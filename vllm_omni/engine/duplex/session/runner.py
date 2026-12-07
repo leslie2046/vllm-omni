@@ -72,6 +72,7 @@ from vllm_omni.engine.duplex.config import (
     resolve_tool_result_timeout_s,
 )
 from vllm_omni.engine.duplex.contracts import (
+    DuplexOutputAction,
     DuplexOutputContext,
     DuplexOutputDecision,
     DuplexStagePort,
@@ -504,7 +505,26 @@ class DuplexSessionRunner:
             return True
         decision: DuplexOutputDecision | None = None
         project = False
-        if stage_id < context.final_stage_id or (stage_id == 0 and self.run.interruption_pending):
+        pending = self.run.semantic_interruption
+        fence = context.identity.fence
+        if (
+            stage_id == 0
+            and context.segment_finished
+            and pending is not None
+            and pending[:2] == (fence.epoch, fence.turn_id)
+            and self.session.epoch == fence.epoch
+            and self.session.active_request_id == request_id
+            and input_transcript
+            and overlap_policy.interruption_mode(self.plugin, self.session) == "semantic"
+            and overlap_policy.is_semantic_backchannel(input_transcript)
+        ):
+            # Project the ASR transcript and a listen decision for this turn.
+            # The older response continues while this turn skips Thinker and TTS.
+            decision = DuplexOutputDecision(
+                action=DuplexOutputAction.DIRECT_RESPONSE,
+                metadata={"model_listen": True, "listen_source": "interruption_backchannel"},
+            )
+        elif stage_id < context.final_stage_id or (stage_id == 0 and self.run.interruption_pending):
             decision = self.model.decide_output(stage_id, output, context, streaming_context=streaming_context)
             # Optional mid-pipeline projection: client sees this stage; TTS still runs.
             if decision is None:

@@ -30,6 +30,14 @@ def interruption_mode(plugin: object, session: DuplexEngineSession) -> str | Non
     return str(session.config.extra_body.get("interruption_mode", "semantic"))
 
 
+def is_semantic_backchannel(transcript: str) -> bool:
+    """Recognize standalone Chinese fillers without swallowing short requests."""
+    if "?" in transcript or "？" in transcript:
+        return False
+    compact = "".join(ch for ch in transcript if ch.isalnum())
+    return 0 < len(compact) <= 6 and all(ch in "嗯哦唔哼呃" for ch in compact)
+
+
 def aura_interruption_decision(
     session: DuplexEngineSession,
     mode: str,

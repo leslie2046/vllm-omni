@@ -308,3 +308,22 @@ def test_respond_projects_semantic_confirmation_once_before_reply_body() -> None
     second = list(plane.project_output(output("<|respond|>你好")))
     assert [event.get("text") for event in second] == ["你好"]
     assert all("aura_respond" not in event for event in second)
+
+
+def test_asr_backchannel_projects_listen_without_committing_thinker_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.model_executor.models.aura_omni.duplex import data_plane
+
+    monkeypatch.setattr(
+        data_plane,
+        "get_duplex_output_decision",
+        lambda _: SimpleNamespace(metadata={"model_listen": True, "listen_source": "interruption_backchannel"}),
+    )
+    plane = AuraDataPlaneSession(_encode_audio)
+    request_id = "duplex-s.abc.e.0.r.stage0-turn1"
+    output = SimpleNamespace(request_id=request_id, finished=True, stage_id=0)
+    [event] = plane.project_output(output)
+    assert event["data_plane_request_id"] == request_id
+    assert event["model_listen"] is True
+    assert event["reason"] == "interruption_backchannel"
+    assert event["abort_data_plane_request"] is True
+    assert "model_context_text" not in event

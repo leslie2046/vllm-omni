@@ -312,3 +312,13 @@ def test_aura_duration_resets_between_client_vad_speech_runs() -> None:
     assert append(False, 20) == "listen"
     assert append(True, 200) == "listen"
     assert append(True, 100) == "barge_in"
+
+
+@pytest.mark.parametrize("text", ["嗯。", "哦！", "嗯，嗯，嗯哼。", "唔。"])
+def test_semantic_backchannel_keeps_listening(text: str) -> None:
+    assert overlap_policy.is_semantic_backchannel(text)
+
+
+@pytest.mark.parametrize("text", ["嗯，换个故事", "哦？", "停止", "继续", "好的", "讲个笑话", ""])
+def test_semantic_backchannel_preserves_requests(text: str) -> None:
+    assert not overlap_policy.is_semantic_backchannel(text)

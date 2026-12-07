@@ -84,7 +84,9 @@ is `session.extra_body.interruption_duration_ms` and defaults to 500 ms.
 - `semantic` keeps the earlier response running while AURA judges the new
   spoken turn. The existing Respond marker cancels the earlier reply's
   remaining output. Silent leaves it running. The confirming turn keeps
-  its own request and response identifiers.
+  its own request and response identifiers. During overlapping speech, ASR-only
+  fillers such as «嗯» and «哦» keep the old reply playing without invoking
+  the thinker. A request containing other words still goes through AURA.
 - `disabled` keeps earlier replies running when a user speaks. Explicit
   cancellation is still available.
 
