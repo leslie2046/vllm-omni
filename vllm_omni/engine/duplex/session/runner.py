@@ -3517,9 +3517,26 @@ class DuplexSessionRunner:
             return
         if session.unanswered_user_items() and session.capabilities.supports_text_only_turn:
             unanswered_source_ids = session.pending_user_source_ids()
+            payload = {"type": "conversation"}
+            # OMNIDUPLEX_TYPED_TURNS_V1
+            if getattr(self.plugin, "supports_omniduplex_typed_turns", False):
+                snapshot = session.history_snapshot()
+                chunks = []
+                for message, source_id in zip(snapshot.messages, snapshot.source_ids):
+                    if source_id not in unanswered_source_ids or message.get("role") != "user":
+                        continue
+                    content = message.get("content")
+                    if isinstance(content, str):
+                        chunks.append(content)
+                    elif isinstance(content, list):
+                        chunks.extend(p["text"] for p in content if isinstance(p, dict)
+                                      and p.get("type") in ("text", "input_text")
+                                      and isinstance(p.get("text"), str))
+                if chunks:
+                    payload["aura_user_text"] = "\n".join(chunks)
             session.reset_unanswered_user_items()
             await self._start_append(
-                {"type": "conversation"},
+                payload,
                 final=True,
                 precreate_response=True,
                 unanswered_source_ids=unanswered_source_ids,

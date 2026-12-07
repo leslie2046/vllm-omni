@@ -531,6 +531,10 @@ def asr2aura(
         # Vision-follow: placeholder zeros may ASR into noise; trust client is_speech.
         if additional_info.get("is_speech") is False:
             transcript = ""
+        # OMNIDUPLEX_TYPED_TURNS_V1
+        user_text = additional_info.get("aura_user_text")
+        if isinstance(user_text, str) and user_text.strip():
+            transcript = user_text
         multi_modal_data = {}
         source_multi_modal_data = src_prompt.get("multi_modal_data") or {}
         if isinstance(source_multi_modal_data, dict):
@@ -567,6 +571,12 @@ def asr2aura(
             # v2 (two-token) history carries the training template's empty
             # think block on every assistant turn, like the native gateway.
             history_prefix = history.render_prefix(think_prefix=bool(additional_info.get("aura_two_token")))
+            # OMNIDUPLEX_CONTEXT_V1: real retained history counts, not token estimates.
+            logger.info(
+                "AURA_CONTEXT session=%s history_messages=%d history_chars=%d retained_video_clips=%d pending_video=%d",
+                session_id, len(history.messages), len(history_prefix),
+                len(history.retained_videos()), int(current_video is not None),
+            )
             prior_videos = history.retained_videos()
             # Native get_vllm_inputs: every retained clip is a <|video_pad|> in
             # order, then this turn. The placeholder on the current user message
@@ -836,12 +846,18 @@ def aura2tts(
             "task_type": [task_type],
             "language": [language],
             "instruct": [instruct],
-            "max_new_tokens": [1 if close_only else int(_first_value(additional_info.get("tts_max_new_tokens"), 2048))],
+            "max_new_tokens": [1 if close_only else int(_first_value(additional_info.get("tts_max_new_tokens"), 4096))],  # OMNIDUPLEX_GENERATION_V1
         }
         if pass_token_ids and assistant_token_ids_for_len:
             tts_info[PRECOMPUTED_TEXT_IDS_KEY] = [assistant_token_ids_for_len]
         else:
             tts_info["text"] = [text]
+        # OMNIDUPLEX_NATIVE_TTS_V1
+        native = additional_info.get("omniduplex_native_initial")
+        if isinstance(native, dict):
+            tts_info["non_streaming_mode"] = [False]
+            tts_info["input_stream"] = {"token_ids": native["token_ids"], "final": False}
+            tts_info[PRECOMPUTED_TEXT_IDS_KEY] = [native["precomputed"]]
         if ref_code_len is not None:
             tts_info["ref_code_length"] = [int(ref_code_len)]
         if task_type == "Base":
@@ -868,6 +884,8 @@ def aura2tts(
                     task_type=str(task_type),
                     additional_info=additional_info if isinstance(additional_info, dict) else None,
                 )
+            if prompt_len is None and isinstance(native, dict):
+                raise ValueError("Native TTS requires exact interleaved prompt length")
             if prompt_len is None:
                 if pass_token_ids and assistant_token_ids_for_len:
                     length_token_ids = assistant_token_ids_for_len

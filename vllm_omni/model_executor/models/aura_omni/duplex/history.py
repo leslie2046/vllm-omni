@@ -15,9 +15,9 @@ import regex as re
 # video messages drops the oldest 30, so the prompt holds 16, not 46.
 # Empty user + <|silent|> after the strip is dropped as a pair.
 # Message-count trim runs only in that same step (Native default 999 rounds).
-_MAX_VIDEO_ROUNDS = 45
-_VIDEO_ROUNDS_TO_REMOVE = 30
-_MAX_CONVERSATION_ROUNDS = 999
+_MAX_VIDEO_ROUNDS = 8
+_VIDEO_ROUNDS_TO_REMOVE = 4
+_MAX_CONVERSATION_ROUNDS = 30
 _SILENT = "<|silent|>"
 _RESPOND = "<|respond|>"
 # AURA_v2 was trained with ms-swift's template, whose _add_non_thinking_prefix()
@@ -181,6 +181,15 @@ class SessionHistory:
         remove = (len(self.messages) - max_messages) // 2 * 2
         if remove > 0:
             self.messages = self.messages[remove:]
+        # OMNIDUPLEX_CONTEXT_V1: additional conservative character budget.
+        # Drop complete oldest user-led groups, never split a tool sequence.
+        # This is not a token limit; video token expansion and tools are separate.
+        while sum(len(str(m.get("content") or "")) for m in self.messages) > 6000:
+            boundaries = [i for i, m in enumerate(self.messages)
+                          if m.get("role") == "user"]
+            if len(boundaries) < 2:
+                break
+            del self.messages[:boundaries[1]]
 
 
 def get_or_create_session_history(session_id: str) -> SessionHistory:

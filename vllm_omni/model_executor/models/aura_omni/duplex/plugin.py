@@ -218,7 +218,7 @@ class AuraDuplexPlugin(DuplexModelPlugin):
         runtime_config: dict[str, object],
         defaults: tuple[object, ...],
     ) -> tuple[object, ...]:
-        del runtime_config
+        # OMNIDUPLEX_GENERATION_V1
         configured = list(defaults)
         aura, talker = self.stages.aura, self.stages.talker
         if len(configured) > aura and isinstance(configured[aura], SamplingParams):
@@ -240,6 +240,18 @@ class AuraDuplexPlugin(DuplexModelPlugin):
                 extra = dict(stage1.extra_args or {})
                 extra["aura_mode"] = "streaming"
                 stage1.extra_args = extra
+                limit = runtime_config.get("omniduplex_max_tokens")
+                temp = runtime_config.get("omniduplex_temperature")
+                if limit is not None:
+                    if type(limit) is not int or not 2 <= limit <= 4097:
+                        raise ValueError("AURA max_response_output_tokens must be an integer in [2, 4097]")
+                    stage1.max_tokens = limit
+                if temp is not None:
+                    if isinstance(temp, bool) or not isinstance(temp, (int, float)) or not 0 <= temp <= 1:
+                        raise ValueError("AURA temperature must be in [0, 1]")
+                    stage1.temperature = float(temp)
+                    # SamplingParams caches sampling_type; clone may carry the old value.
+                    getattr(stage1, "__dict__", {}).pop("sampling_type", None)
             configured[aura] = stage1
         # Codec EOS (2150) and the 1024-token cap are defaults for an unset
         # Talker config. A value already set by yaml or the caller is kept,
@@ -298,6 +310,9 @@ class AuraDuplexPlugin(DuplexModelPlugin):
         # that flag is not user audio or video. ``has_pending_tool_followup``
         # decides whether the whole tool batch is ready to answer.
         public_payload = {key: value for key, value in payload.items() if not str(key).startswith("_")}
+        # OMNIDUPLEX_TYPED_TURNS_V1
+        user_text = payload.get("aura_user_text")
+        typed_turn = public_payload.get("type") == "conversation" and isinstance(user_text, str) and bool(user_text.strip())
         if public_payload.get("type") == "conversation" and len(public_payload) == 1:
             return self._plan_tool_followup(request_id=request_id, fence=fence, runtime_config=runtime_config)
 
@@ -316,6 +331,10 @@ class AuraDuplexPlugin(DuplexModelPlugin):
         sample_rate_hz = int(sample_rate_hz or payload.get("sample_rate_hz") or 16000)
         wav_rms = float(np.sqrt(np.mean(np.square(wav.astype(np.float32, copy=False))))) if wav.size else 0.0
         near_silent = wav.size == 0 or not np.any(wav) or wav_rms < 1e-3
+        if typed_turn:
+            is_speech = False
+            wav = np.linspace(1e-4, -1e-4, max(1600, sample_rate_hz // 10), dtype=np.float32)
+            has_audio = True
         if mm and (not has_audio or (not is_speech and near_silent)):
             n = max(1600, int(sample_rate_hz) // 10)
             wav = np.linspace(1e-4, -1e-4, n, dtype=np.float32)
@@ -339,6 +358,8 @@ class AuraDuplexPlugin(DuplexModelPlugin):
             "tts_language": runtime_config.get("tts_language", "Chinese"),
             "tts_speaker": runtime_config.get("tts_speaker", "Vivian"),
         }
+        if typed_turn:
+            additional_information["aura_user_text"] = user_text
         item_id = payload.get("realtime_item_id")
         if isinstance(item_id, str) and item_id:
             additional_information["realtime_item_id"] = item_id
@@ -370,7 +391,7 @@ class AuraDuplexPlugin(DuplexModelPlugin):
             "multi_modal_data": multi_modal_data,
             "additional_information": additional_information,
         }
-        if is_speech:
+        if is_speech or typed_turn:
             # A new utterance drops results of a batch that never got its
             # follow-up (round cap, or the user spoke over the tools).
             prompt["_aura_tool_pending_consumed"] = True
@@ -781,6 +802,8 @@ class AuraDuplexPlugin(DuplexModelPlugin):
         default_prompt = self._default_system_prompt()
         system_prompt = extra.get("aura_system_prompt") or config.instructions or default_prompt
         runtime: dict[str, object] = {
+            "omniduplex_max_tokens": config.max_tokens,
+            "omniduplex_temperature": config.temperature,
             "aura_system_prompt": str(system_prompt),
             "instructions": str(system_prompt),
             "aura_two_token": self._profile is AURA_V2,
@@ -821,6 +844,8 @@ class AuraDuplexPlugin(DuplexModelPlugin):
         updated["aura_system_prompt"] = prompt
         updated["instructions"] = str(config.instructions) if config.instructions else prompt
         updated["aura_two_token"] = self._profile is AURA_V2
+        updated["omniduplex_max_tokens"] = config.max_tokens
+        updated["omniduplex_temperature"] = config.temperature
         tools = chat_template_tools(extra.get("realtime_tools"))
         if tools:
             updated["aura_tools"] = tools
@@ -855,3 +880,5 @@ class AuraDuplexPlugin(DuplexModelPlugin):
 
 
 __all__ = ["AURA_SILENT_TOKEN_ID", "AuraDuplexPlugin"]
+
+AuraDuplexPlugin.supports_omniduplex_typed_turns = True

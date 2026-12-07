@@ -1038,6 +1038,24 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         req_state: OrchestratorRequestState,
         stage_metrics: Any,
     ) -> None:
+        # OMNIDUPLEX_NATIVE_TTS_V1
+        from vllm_omni.model_executor.models.aura_omni.duplex.omniduplex_native_tts import route_native_tts
+        try:
+            native_handled = await route_native_tts(self, stage_id, replica_id, output, req_state)
+        except Exception as exc:
+            logger.exception("AURA_NATIVE_TTS failed; aborting request")
+            if not await self._handle_forward_failure(req_state.request_id, stage_id, req_state, exc):
+                raise
+            return
+        if self.request_states.get(req_state.request_id) is not req_state:
+            return
+        if native_handled:
+            req_state.skip_legacy_stage_forward = True
+            try:
+                await super()._route_output(stage_id, replica_id, output, req_state, stage_metrics)
+            finally:
+                req_state.skip_legacy_stage_forward = False
+            return
         plan = self.plugin.plan_partial_stage_output(self, stage_id, replica_id, output, req_state)
         deferred: PartialStageForward | None = None
         if plan is not None:
