@@ -1,0 +1,11 @@
+# Development image: reuse the exact upstream runtime used by OmniDuplex.
+FROM vllm/vllm-omni:nightly-ec4b3cb5021a84a44b9f28757136262b78b43d4f
+
+# Overlay tracked Python sources without reinstalling CUDA, PyTorch or vLLM.
+# Keep installed/generated files (e.g. _version.py) that are absent in git.
+COPY vllm_omni/ /tmp/aura-v2/vllm_omni/
+RUN python -c "import importlib.util, shutil; from pathlib import Path; src = Path('/tmp/aura-v2/vllm_omni'); spec = importlib.util.find_spec('vllm_omni'); dst = Path(spec.origin).parent; shutil.copytree(src, dst, dirs_exist_ok=True); print('Installed AURA v2 sources:', dst)" \
+    && python -m compileall -q /tmp/aura-v2/vllm_omni \
+    && rm -rf /tmp/aura-v2
+
+ENV AURA_NATIVE_TTS=1
