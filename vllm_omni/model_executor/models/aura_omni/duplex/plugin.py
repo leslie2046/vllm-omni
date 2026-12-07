@@ -795,6 +795,8 @@ class AuraDuplexPlugin(DuplexModelPlugin):
             raise DuplexRuntimeConfigError("AURA duplex extra_body must be an object")
         if "interruption_mode" in extra_body and extra_body["interruption_mode"] not in AURA_INTERRUPTION_MODES:
             raise DuplexRuntimeConfigError("interruption_mode must be instant, duration, semantic or disabled")
+        if "interruption_early_barge_in" in extra_body and type(extra_body["interruption_early_barge_in"]) is not bool:
+            raise DuplexRuntimeConfigError("interruption_early_barge_in must be a boolean")
         if "interruption_duration_ms" in extra_body:
             duration = extra_body["interruption_duration_ms"]
             if type(duration) is not int or duration <= 0:

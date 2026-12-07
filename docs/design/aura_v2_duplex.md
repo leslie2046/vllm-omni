@@ -90,6 +90,18 @@ is `session.extra_body.interruption_duration_ms` and defaults to 500 ms.
 - `disabled` keeps earlier replies running when a user speaks. Explicit
   cancellation is still available.
 
+`overlap.decision` describes how the server handled an input append that
+overlapped an existing response. Its `policy` is the session's `overlap_policy`.
+An append handled by AURA in `semantic` mode reports `action: listen` while
+the earlier response continues. A later Respond marker triggers cancellation
+through the existing response lifecycle events. Clients using server VAD can set
+`session.extra_body.interruption_early_barge_in: true` to also stop the older
+reply once continuous speech reaches `interruption_duration_ms`. Until then,
+`metadata.interruption_speech_detected` reports whether the append contained
+acoustically detected speech so the client can lower or restore playback volume
+without waiting for the turn to commit. `cancel_reason` on an overlap decision
+accompanies `action: barge_in`.
+
 The interruption mode controls automatic cancellation independently of the VAD
 used to end user turns. In Realtime sessions with an explicit interruption
 mode, AURA also accepts `turn_detection.interrupt_response: false`. Clients

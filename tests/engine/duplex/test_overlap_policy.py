@@ -298,6 +298,10 @@ def test_aura_acoustic_interruption(mode: str, speech_ms: int, expected: str) ->
     )
     assert decision["action"] == expected
     assert decision["buffer_audio"] is True
+    if expected == "barge_in":
+        assert decision["cancel_reason"] == f"interruption_{mode}"
+    else:
+        assert "cancel_reason" not in decision
 
 
 def test_aura_duration_resets_between_client_vad_speech_runs() -> None:
@@ -312,6 +316,34 @@ def test_aura_duration_resets_between_client_vad_speech_runs() -> None:
     assert append(False, 20) == "listen"
     assert append(True, 200) == "listen"
     assert append(True, 100) == "barge_in"
+
+
+@pytest.mark.parametrize(
+    ("speech_ms", "detected", "expected"),
+    [(0, False, "listen"), (128, True, "listen"), (499, True, "listen"), (500, True, "barge_in")],
+)
+def test_aura_early_semantic_interruption(speech_ms: int, detected: bool, expected: str) -> None:
+    session = _session(extra_body={"interruption_early_barge_in": True, "interruption_duration_ms": 500})
+    decision = overlap_policy.aura_interruption_decision(
+        session, "semantic", is_speech=True, continuous_speech_ms=speech_ms, duration_ms=200
+    )
+    assert decision["action"] == expected
+    assert decision["interruption_speech_detected"] is detected
+    # Smart Turn keeps the pause and the opening words in the current turn.
+    assert decision["buffer_audio"] is True
+    assert decision.get("cancel_reason") == ("interruption_duration" if expected == "barge_in" else None)
+
+
+def test_aura_early_semantic_interruption_needs_server_vad() -> None:
+    decision = overlap_policy.aura_interruption_decision(
+        _session(extra_body={"interruption_early_barge_in": True}),
+        "semantic",
+        is_speech=True,
+        continuous_speech_ms=None,
+        duration_ms=1000,
+    )
+    assert decision["action"] == "listen"
+    assert "interruption_speech_detected" not in decision
 
 
 @pytest.mark.parametrize("text", ["嗯。", "哦！", "嗯，嗯，嗯哼。", "唔。"])

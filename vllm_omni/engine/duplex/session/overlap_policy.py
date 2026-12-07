@@ -46,7 +46,7 @@ def aura_interruption_decision(
     continuous_speech_ms: int | None,
     duration_ms: int,
 ) -> dict[str, object]:
-    """Only Instant and Duration can cancel on audio input alone."""
+    """Evaluate the opening speech before AURA can judge a completed turn."""
     if continuous_speech_ms is None and mode == "duration":
         # Client-owned VAD sends contiguous speech/silence appends.
         if is_speech:
@@ -54,16 +54,19 @@ def aura_interruption_decision(
         else:
             session.reset_overlap_speech()
         continuous_speech_ms = session.overlap_speech_ms
-    duration = session.config.extra_body.get("interruption_duration_ms", DEFAULT_INTERRUPTION_DURATION_MS)
+    extra = session.config.extra_body
+    early_semantic = (
+        mode == "semantic" and extra.get("interruption_early_barge_in") is True and continuous_speech_ms is not None
+    )
+    duration = extra.get("interruption_duration_ms", DEFAULT_INTERRUPTION_DURATION_MS)
     threshold = duration if isinstance(duration, int) else DEFAULT_INTERRUPTION_DURATION_MS
     interrupt = is_speech and (
         (mode == "instant" and continuous_speech_ms != 0)
-        or (mode == "duration" and (continuous_speech_ms or 0) >= threshold)
+        or ((mode == "duration" or early_semantic) and (continuous_speech_ms or 0) >= threshold)
     )
-    return {
+    decision: dict[str, object] = {
         "action": "barge_in" if interrupt else "listen",
         "reason": f"aura_interruption_{mode}",
-        "cancel_reason": f"interruption_{mode}",
         "duration_ms": duration_ms,
         "overlap_speech_ms": continuous_speech_ms,
         "buffer_audio": is_speech,
@@ -71,6 +74,11 @@ def aura_interruption_decision(
         "defer_runtime_append": False,
         "force_listen": False,
     }
+    if early_semantic:
+        decision["interruption_speech_detected"] = is_speech and bool(continuous_speech_ms)
+    if interrupt:
+        decision["cancel_reason"] = "interruption_duration" if early_semantic else f"interruption_{mode}"
+    return decision
 
 
 def decide(
