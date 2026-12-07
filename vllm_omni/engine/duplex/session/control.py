@@ -27,7 +27,7 @@ from vllm_omni.engine.duplex.commands import CancelFunctionCall
 from vllm_omni.engine.duplex.config import DuplexConfigError, realtime_item_to_history_message
 from vllm_omni.engine.duplex.contracts import ToolCallAbandonReason
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError, validate_session_tools
-from vllm_omni.engine.duplex.session import helpers
+from vllm_omni.engine.duplex.session import helpers, overlap_policy
 from vllm_omni.engine.duplex.session.context import DuplexSessionContext
 from vllm_omni.engine.duplex.session.emitter import SessionEmitter, session_auto_responds
 from vllm_omni.engine.duplex.session.input_clock import check_input_clock_supported, check_input_clock_unchanged
@@ -351,9 +351,21 @@ class SessionControl:
         except (DuplexRuntimeConfigError, DuplexConfigError) as exc:
             self._out.emit_error(exc.code, str(exc), event_id=realtime_event_id)
             return
+        detector_config = pending_turn_detection.config if pending_turn_detection is not None else self._config
+        if (
+            detector_config is not None
+            and not detector_config.interrupt_response
+            and not getattr(self._ctx.plugin, "supports_omniduplex_interruption", False)
+        ):
+            self._out.emit_error(
+                "unsupported_turn_detection",
+                "turn_detection.interrupt_response=false with interruption_mode requires AURA",
+                event_id=realtime_event_id,
+            )
+            return
         # Also when the update only turns auto_response on under a live semantic_vad.
         unsupported = self._semantic_vad_unsupported(
-            pending_turn_detection.config if pending_turn_detection is not None else self._config,
+            detector_config,
             candidate_config.extra_body,
         )
         if unsupported is not None:
@@ -416,6 +428,9 @@ class SessionControl:
             # already accepted. Copy so a later mutation cannot rewrite the event.
             public = dict(payload)
             public["id"] = session.session_id
+            mode = overlap_policy.interruption_mode(self._ctx.plugin, session)
+            if mode is not None:
+                public["interruption_mode"] = mode
             return public
 
         def without_turn_detection(public: dict[str, object]) -> dict[str, object]:

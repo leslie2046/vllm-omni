@@ -70,6 +70,8 @@ class DuplexRunState:
     #: assistant audio is still draining. Cleared on barge-in/cancel, or when
     #: the next ephemeral turn begins. Orthogonal to barge-in (which cancels the reply).
     concurrent_turn_requests_released: bool = False
+    #: Older replies that a committed spoken turn may interrupt (epoch, turn, response ids).
+    semantic_interruption: tuple[int, int, tuple[str, ...]] | None = None
     #: The plugin wants the next silence append issued immediately instead of on
     #: the 80 ms pacing clock (for example while a model decodes a tool call).
     fast_path_active: bool = False

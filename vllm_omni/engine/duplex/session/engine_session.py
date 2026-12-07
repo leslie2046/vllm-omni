@@ -1591,6 +1591,14 @@ class DuplexEngineSession:
         playback = self._playback.by_response.get(response_id)
         return playback.snapshot() if playback is not None else DuplexPlaybackCursor().snapshot()
 
+    def pending_playback_response_ids(self) -> tuple[str, ...]:
+        """Replies whose audio has been sent but the client has yet to play."""
+        return tuple(
+            response_id
+            for response_id, cursor in self._playback.by_response.items()
+            if cursor.sent_ms > cursor.committed_ms
+        )
+
     def acknowledge_playback(
         self,
         played_ms: int,

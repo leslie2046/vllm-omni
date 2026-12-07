@@ -279,3 +279,36 @@ def test_barge_in_on_speech_without_vad_still_barges_in_on_speech() -> None:
 
     assert decision["action"] == "barge_in"
     assert decision["reason"] == "barge_in_on_speech"
+
+
+@pytest.mark.parametrize(
+    ("mode", "speech_ms", "expected"),
+    [
+        ("instant", 96, "barge_in"),
+        ("instant", 0, "listen"),
+        ("duration", 499, "listen"),
+        ("duration", 500, "barge_in"),
+        ("semantic", 1000, "listen"),
+        ("disabled", 1000, "listen"),
+    ],
+)
+def test_aura_acoustic_interruption(mode: str, speech_ms: int, expected: str) -> None:
+    decision = overlap_policy.aura_interruption_decision(
+        _session(), mode, is_speech=True, continuous_speech_ms=speech_ms, duration_ms=200
+    )
+    assert decision["action"] == expected
+    assert decision["buffer_audio"] is True
+
+
+def test_aura_duration_resets_between_client_vad_speech_runs() -> None:
+    session = _session(extra_body={"interruption_duration_ms": 300})
+
+    def append(is_speech: bool, duration: int) -> object:
+        return overlap_policy.aura_interruption_decision(
+            session, "duration", is_speech=is_speech, continuous_speech_ms=None, duration_ms=duration
+        )["action"]
+
+    assert append(True, 200) == "listen"
+    assert append(False, 20) == "listen"
+    assert append(True, 200) == "listen"
+    assert append(True, 100) == "barge_in"

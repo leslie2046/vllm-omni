@@ -413,7 +413,11 @@ class DuplexSessionRunner:
         session.config.playback_commit_policy = DuplexPlaybackCommitPolicy.ACK_ONLY.value
         self.control.init_turn_detection()
         self._worker = self._loop.create_task(self._run(), name=f"duplex-session-{session.session_id}")
-        self.emit({"type": "session.created", "session": session.as_public_dict()})
+        public_session = session.as_public_dict()
+        mode = overlap_policy.interruption_mode(self.plugin, session)
+        if mode is not None:
+            public_session["interruption_mode"] = mode
+        self.emit({"type": "session.created", "session": public_session})
 
     def submit(self, command: DuplexCommand) -> None:
         if isinstance(command, AppendAudio | AppendText):
@@ -1337,7 +1341,10 @@ class DuplexSessionRunner:
             if (
                 any(isinstance(event, PlaybackAcknowledged) for event in events)
                 and self.session.capabilities.allows_video_without_audio()
-                and not self.session.capabilities.supports_concurrent_turn_requests
+                and (
+                    not self.session.capabilities.supports_concurrent_turn_requests
+                    or overlap_policy.interruption_mode(self.plugin, self.session) is not None
+                )
                 and not helpers.response_in_progress(self.session, self.tasks)
                 and self.model_state.deferred_response_create
                 and (pending_observation := self.model_state.committed_audio_payload) is not None
@@ -2059,8 +2066,10 @@ class DuplexSessionRunner:
         defer_append = False
         buffer_overlap_audio = True
         self._mark_pending_silence_superseded()
+        interruption_mode = overlap_policy.interruption_mode(self.plugin, session)
         overlap_active = helpers.response_in_progress(self.session, self.tasks) and (
-            not auto_responds
+            interruption_mode is not None
+            or not auto_responds
             or (
                 session.capabilities.supports_barge_in
                 and (
@@ -2070,7 +2079,18 @@ class DuplexSessionRunner:
             )
         )
         if overlap_active:
-            decision = overlap_policy.decide(self.session, event, payload, auto_responds=auto_responds)
+            if interruption_mode is not None and not overlap_policy.event_requests_barge_in(event) and not video_only:
+                decision = overlap_policy.aura_interruption_decision(
+                    session,
+                    interruption_mode,
+                    is_speech=payload["is_speech"] is True,
+                    continuous_speech_ms=vad_result.continuous_speech_ms if vad_result is not None else None,
+                    duration_ms=overlap_policy.input_audio_duration_ms(event, payload),
+                )
+                if not decision["buffer_audio"] and payload.get("video_frames"):
+                    decision["buffer_audio"] = True
+            else:
+                decision = overlap_policy.decide(self.session, event, payload, auto_responds=auto_responds)
             self._emit_events([helpers.overlap_decision_event(self.session, decision)])
             action = decision.get("action")
             if action == "drop":
@@ -2092,7 +2112,7 @@ class DuplexSessionRunner:
                     return
                 buffer_overlap_audio = True
                 defer_append = False
-        elif not auto_responds and not overlap_policy.input_looks_like_speech(self.session, event, payload):
+        elif not auto_responds and payload["is_speech"] is False:
             # Turn-mode only: skip silent chunks so they don't open a response.
             # Vision-carrying silent appends must still buffer when the model
             # allows video without required audio.
@@ -2337,6 +2357,19 @@ class DuplexSessionRunner:
             stage_id=0,
             resumable=session.capabilities.supports_core_resumable_request,
         )
+        if (
+            final
+            and payload.get("is_speech") is True
+            and overlap_policy.interruption_mode(self.plugin, session) == "semantic"
+        ):
+            prior_responses = dict.fromkeys(session.pending_playback_response_ids())
+            for request in session.draining_request_ids():
+                if (response_id := session.response_id_for_request(request)) is not None:
+                    prior_responses[response_id] = None
+            if session.active_response_id is not None:
+                prior_responses[session.active_response_id] = None
+            if prior_responses:
+                payload = {**payload, "_semantic_interruption_targets": tuple(prior_responses)}
         if final or precreate_response:
             session.bind_request(request_id)
         if precreate_response:
@@ -3415,7 +3448,10 @@ class DuplexSessionRunner:
                 model_state.input_since_commit = False
             return False
         self.memory.note_committed_input(flushed)
-        if overlap_policy.should_force_listen_for_short_commit(self.session, event, flushed):
+        if event.get("force_listen") is True or (
+            overlap_policy.interruption_mode(self.plugin, session) is None
+            and overlap_policy.should_force_listen_for_short_commit(session, event, flushed)
+        ):
             flushed = dict(flushed)
             flushed["force_listen"] = True
         model_state.input_since_commit = False
@@ -3803,6 +3839,9 @@ class DuplexSessionRunner:
         session = self.session
         model_state = self.model_state
         event_type = str(event.get("type"))
+        mode = overlap_policy.interruption_mode(self.plugin, session)
+        if event_type in {"input.commit", "input_audio_buffer.commit"} and mode is not None:
+            session.reset_overlap_speech()
         realtime_item_id = event.get("realtime_item_id")
         realtime_validated_audio_commit = (
             event_type == "input_audio_buffer.commit" and isinstance(realtime_item_id, str) and bool(realtime_item_id)
@@ -3868,19 +3907,24 @@ class DuplexSessionRunner:
                     auto_responds=self._session_auto_responds(),
                     speech_since_commit=model_state.speech_since_commit,
                     active_response_id=session.active_response_id,
-                    overlap_speech_ms=session.overlap_speech_ms,
+                    overlap_speech_ms=session.overlap_speech_ms
+                    if mode is None
+                    else int(model_state.speech_since_commit),
                     response_in_progress=helpers.response_in_progress(self.session, self.tasks),
                     playback_active=helpers.assistant_playback_active(self.session),
                 )
             )
-            if commit_action is CommitAction.DEFER_ACTIVE_RESPONSE:
+            if commit_action is CommitAction.DEFER_ACTIVE_RESPONSE or (
+                mode is not None and commit_action is CommitAction.START_AUTO_RESPONSE
+            ):
                 if not helpers.next_commit_allowed(
                     self.session,
                     self.tasks,
                     concurrent_turn_requests_released=self.run.concurrent_turn_requests_released,
                 ):
                     if (
-                        session.config.overlap_policy != DuplexOverlapPolicy.LISTEN_ONLY.value
+                        mode is None
+                        and session.config.overlap_policy != DuplexOverlapPolicy.LISTEN_ONLY.value
                         and session.overlap_speech_ms <= session.config.overlap_short_ack_ms
                     ):
                         self._discard_short_overlap_ack(
@@ -3926,7 +3970,7 @@ class DuplexSessionRunner:
         if (
             not next_commit_allowed
             and session.capabilities.allows_video_without_audio()
-            and not session.capabilities.supports_concurrent_turn_requests
+            and (mode is not None or not session.capabilities.supports_concurrent_turn_requests)
             and self._defer_commit_behind_active_response(
                 event,
                 realtime_item_id=realtime_item_id,

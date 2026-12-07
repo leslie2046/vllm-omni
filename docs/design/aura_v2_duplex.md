@@ -71,6 +71,29 @@ temperature from the deploy profile (the shipped profile uses 0.2). The plugin
 forces ``min_tokens`` to 0 and the penalty fields to their no-penalty values so
 a penalty cannot push the control token; it does not override temperature.
 
+## Speech interruption during playback
+
+AURA sessions default to `semantic`. Set `session.extra_body.interruption_mode`
+to `instant`, `duration`, `semantic` or `disabled`. The duration threshold
+is `session.extra_body.interruption_duration_ms` and defaults to 500 ms.
+
+- `instant` cancels when VAD detects speech during a response.
+- `duration` cancels once continuous detected speech reaches the threshold.
+  Endpoint padding and silence do not count toward it.
+- `semantic` keeps the earlier response running while AURA judges the new
+  spoken turn. The existing Respond marker cancels the earlier reply's
+  remaining output. Silent leaves it running. The confirming turn keeps
+  its own request and response identifiers.
+- `disabled` keeps earlier replies running when a user speaks. Explicit
+  cancellation is still available.
+
+The interruption mode controls automatic cancellation independently of the VAD
+used to end user turns. In Realtime sessions with an explicit interruption
+mode, AURA also accepts `turn_detection.interrupt_response: false`. Clients
+can distinguish cancellation of a still-running reply (`response.done` with
+status `cancelled`) from clearing audio buffered after generation
+(`output_audio_buffer.cleared`).
+
 ## Control-token families
 
 v1 and v2 tokenizers share ids: v2's vocabulary still contains v1's silent id

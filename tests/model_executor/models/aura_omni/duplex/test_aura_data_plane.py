@@ -289,3 +289,22 @@ def test_project_does_not_republish_a_tool_call_when_stop_text_is_appended() -> 
     ]
     assert len(first_calls) == 1
     assert second_calls == []
+
+
+def test_respond_projects_semantic_confirmation_once_before_reply_body() -> None:
+    plane = AuraDataPlaneSession(_encode_audio)
+    request_id = "duplex-s.abc.e.0.r.stage1-turn9"
+
+    def output(text: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            request_id=request_id,
+            finished=False,
+            stage_id=1,
+            outputs=[SimpleNamespace(text=text, cumulative_text=text)],
+        )
+
+    first = list(plane.project_output(output("<|respond|>")))
+    assert [event.get("aura_respond") for event in first] == [True]
+    second = list(plane.project_output(output("<|respond|>你好")))
+    assert [event.get("text") for event in second] == ["你好"]
+    assert all("aura_respond" not in event for event in second)

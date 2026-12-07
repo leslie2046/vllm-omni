@@ -16,12 +16,14 @@ from vllm_omni.engine.duplex.contracts import (
     duplex_turn_id_from_request_id,
 )
 from vllm_omni.engine.duplex.plugin import DuplexDataPlane, EncodeAudio
+from vllm_omni.model_executor.models.aura_omni.control_tokens import AURA_V2
 from vllm_omni.model_executor.models.aura_omni.duplex.stages import AURA_STAGE_LAYOUT, AuraStageLayout
 from vllm_omni.model_executor.models.aura_omni.duplex.tools_utils import (
     extract_finished_tool_calls,
     safe_streaming_prefix,
 )
 from vllm_omni.model_executor.stage_input_processors.aura_omni import (
+    RESPOND_TEXT,
     SILENT_TEXT,
     _speech_text,
     is_control_text_prefix,
@@ -46,6 +48,7 @@ class _RequestState:
     text_emitted: str = ""
     audio_offset: int = 0
     silent: bool = False
+    respond_projected: bool = False
     terminal: bool = False
     context_committed: bool = False
     stage_seen: set[int] = field(default_factory=set)
@@ -310,6 +313,11 @@ class AuraDataPlaneSession(DuplexDataPlane):
             return
 
         raw_text = _raw_text_from(output, completion)
+        if stage_id == self._stages.aura and not state.respond_projected:
+            token_ids = getattr(completion, "token_ids", ())
+            if raw_text.lstrip().startswith(RESPOND_TEXT) or (token_ids and token_ids[0] == AURA_V2.respond_id):
+                state.respond_projected = True
+                yield _event(data_plane_request_id=request_id, aura_respond=True)
         # Hold a <tool_call> tag (complete or still forming) out of the
         # client-visible transcript stream; the natural-language prefix
         # before it, if any, still streams normally.

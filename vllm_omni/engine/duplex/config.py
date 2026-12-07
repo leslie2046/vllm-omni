@@ -75,6 +75,10 @@ def _session_action_capture(value: object) -> bool:
     return value
 
 
+AURA_INTERRUPTION_MODES = ("instant", "duration", "semantic", "disabled")
+DEFAULT_INTERRUPTION_DURATION_MS = 500
+
+
 class DuplexOverlapPolicy(str, Enum):
     LISTEN_ONLY = "listen_only"
     BARGE_IN_ON_SPEECH = "barge_in_on_speech"

@@ -16,7 +16,7 @@ from vllm.multimodal.image import open_image
 from vllm.sampling_params import SamplingParams
 
 from vllm_omni.config.stage_config import PipelineConfig
-from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
+from vllm_omni.engine.duplex.config import AURA_INTERRUPTION_MODES, DuplexCapabilities, DuplexSessionConfig
 from vllm_omni.engine.duplex.contracts import (
     DuplexAppendPlan,
     DuplexFence,
@@ -792,7 +792,13 @@ class AuraDuplexPlugin(DuplexModelPlugin):
         if extra_body is None:
             return
         if not isinstance(extra_body, dict):
-            raise ValueError("AURA duplex extra_body must be an object")
+            raise DuplexRuntimeConfigError("AURA duplex extra_body must be an object")
+        if "interruption_mode" in extra_body and extra_body["interruption_mode"] not in AURA_INTERRUPTION_MODES:
+            raise DuplexRuntimeConfigError("interruption_mode must be instant, duration, semantic or disabled")
+        if "interruption_duration_ms" in extra_body:
+            duration = extra_body["interruption_duration_ms"]
+            if type(duration) is not int or duration <= 0:
+                raise DuplexRuntimeConfigError("interruption_duration_ms must be a positive integer")
 
     async def prepare_runtime_config(
         self, config: DuplexSessionConfig, *, model_config: object | None
@@ -882,3 +888,4 @@ class AuraDuplexPlugin(DuplexModelPlugin):
 __all__ = ["AURA_SILENT_TOKEN_ID", "AuraDuplexPlugin"]
 
 AuraDuplexPlugin.supports_omniduplex_typed_turns = True
+AuraDuplexPlugin.supports_omniduplex_interruption = True

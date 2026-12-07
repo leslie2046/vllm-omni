@@ -72,6 +72,7 @@ class StreamingVADResult:
     # Actual start of the silence that produced speech_stopped. Hysteresis
     # can delay the stop beyond silence_duration_ms.
     silence_start_ms: int | None = None
+    continuous_speech_ms: int = 0
 
 
 _T = TypeVar("_T")
@@ -398,6 +399,7 @@ class SileroStreamingVAD:
         self._pending = np.empty(0, dtype=np.float32)
         self._speech_active = False
         self._candidate_samples = 0
+        self._continuous_speech_samples = 0
         self._candidate_start_sample: int | None = None
         self._silence_samples = 0
         self._processed_samples = 0
@@ -541,6 +543,7 @@ class SileroStreamingVAD:
         end_ms: int | None = None
         silence_start_ms: int | None = None
         max_probability = 0.0
+        max_continuous_samples = 0
         contained_speech = self._speech_active
         min_speech_samples = max(1, round(self.config.min_speech_duration_ms * self._SAMPLE_RATE_HZ / 1000))
         min_silence_samples = max(1, round(self.config.silence_duration_ms * self._SAMPLE_RATE_HZ / 1000))
@@ -555,6 +558,11 @@ class SileroStreamingVAD:
             self._processed_samples += self._WINDOW_SAMPLES
             probability = min(1.0, max(0.0, float(cast("float", (yield FrameScoreRequest(frame))))))
             max_probability = max(max_probability, probability)
+            if probability >= self.config.threshold:
+                self._continuous_speech_samples += self._WINDOW_SAMPLES
+                max_continuous_samples = max(max_continuous_samples, self._continuous_speech_samples)
+            else:
+                self._continuous_speech_samples = 0
 
             if self._speech_active:
                 contained_speech = True
@@ -609,7 +617,15 @@ class SileroStreamingVAD:
         self._pending = pending[offset:].copy()
 
         return StreamingVADResult(
-            contained_speech, self._speech_active, started, stopped, max_probability, start_ms, end_ms, silence_start_ms
+            contained_speech,
+            self._speech_active,
+            started,
+            stopped,
+            max_probability,
+            start_ms,
+            end_ms,
+            silence_start_ms,
+            round(max_continuous_samples * 1000 / self._SAMPLE_RATE_HZ),
         )
 
     def _score_frame(self, frame: np.ndarray) -> float:

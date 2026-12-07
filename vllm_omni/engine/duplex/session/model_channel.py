@@ -54,7 +54,7 @@ from vllm_omni.engine.duplex.plugin import (
     payload_turn_id,
     settle_response_runtime,
 )
-from vllm_omni.engine.duplex.session import helpers
+from vllm_omni.engine.duplex.session import helpers, overlap_policy
 from vllm_omni.engine.duplex.session.action_ledger import ActionLedgerError
 from vllm_omni.engine.duplex.session.context import CommittedInputContinuation, DuplexSessionContext, StageOutput
 from vllm_omni.engine.duplex.session.emitter import SessionEmitter
@@ -394,7 +394,9 @@ class ModelChannel:
         # ledger bookkeeping, not a model hint.
         engine_unit = isinstance(payload, Mapping) and bool(payload.get("engine_injected_unit"))
         input_origin = capture_input_origin(payload)
+        interruption_targets = None
         if isinstance(payload, dict):
+            interruption_targets = payload.pop("_semantic_interruption_targets", None)
             payload.pop("engine_injected_unit", None)
             payload.pop("retained_committed_unit", None)
         # Session stats: the chunk's in-engine interval starts when its append is taken up.
@@ -703,6 +705,12 @@ class ModelChannel:
                 raise
             session.touch_lease(DuplexLeaseActivity.APPEND)
             session.bind_request(request_id)
+            if final:
+                self._ctx.run.semantic_interruption = (
+                    (fence.epoch, fence.turn_id, interruption_targets)
+                    if isinstance(interruption_targets, tuple)
+                    else None
+                )
             # Consuming a Stage0 bind closes the concurrent-turn gate even when
             # this turn used a fresh ephemeral id (not the reuse branch above).
             if stage_id == 0:
@@ -1317,6 +1325,57 @@ class ModelChannel:
         finally:
             await self._ctx.stage_port.cleanup(release_ids)
 
+    async def _interrupt_for_semantic_response(self, model_turn_id: int | None) -> None:
+        """Cancel only the older reply; the confirming turn keeps its stages and epoch."""
+        session = self._ctx.session
+        pending = self._ctx.run.semantic_interruption
+        if pending is None or pending[:2] != (session.epoch, model_turn_id):
+            return
+        self._ctx.run.semantic_interruption = None
+        if overlap_policy.interruption_mode(self._ctx.plugin, session) != "semantic":
+            return
+        for response_id in pending[2]:
+            if response_id != session.active_response_id:
+                await self._interrupt_older_response(response_id)
+
+    async def _interrupt_older_response(self, response_id: str) -> None:
+        session = self._ctx.session
+        draining_ids = [
+            request_id
+            for request_id in session.draining_request_ids()
+            if session.response_id_for_request(request_id) == response_id
+        ]
+        playback = session.playback_for_response(response_id).as_dict()
+        committed_ms = playback["committed_ms"]
+        if not draining_ids and playback["sent_ms"] <= committed_ms:
+            return
+        session.clear_draining_for_response(response_id)
+        session.release_resources_for_request_ids(draining_ids)
+        for request_id in draining_ids:
+            self._ctx.plugin.data_plane.mark_terminal(request_id)
+        helpers.commit_played_response_history(session, response_id, committed_ms)
+        if committed_ms == 0:
+            settle_response_runtime(self._ctx.plugin, session, committed=False, response_id=response_id)
+        if session.perf is not None:
+            session.perf.end_response(response_id)
+        self._out.emit(
+            {
+                "type": "audio.cancelled",
+                "session_id": session.session_id,
+                "response_id": response_id,
+                "reason": "interruption_semantic",
+                "cancelled_epoch": session.epoch,
+                "epoch": session.epoch,
+                "committed_ms": committed_ms,
+                "playback": playback,
+            }
+        )
+        if draining_ids:
+            try:
+                await self._ctx.stage_port.cleanup(draining_ids, abort=True)
+            except Exception:
+                logger.warning("Failed to abort interrupted AURA response %s", response_id, exc_info=True)
+
     def _terminal_listen_turn_id(
         self,
         model_result: dict[str, object],
@@ -1704,6 +1763,14 @@ class ModelChannel:
         )
         if isinstance(data_plane_request_id, str) and not active_request_matches and not draining:
             return close_reason, emitted_response
+        model_turn_id = coerce_int(model_result.get("model_turn_id"))
+        if model_result.get("aura_respond") is True:
+            await self._interrupt_for_semantic_response(model_turn_id)
+            return close_reason, emitted_response
+        if model_result.get("is_listen") is True:
+            pending = self._ctx.run.semantic_interruption
+            if pending is not None and pending[:2] == (session.epoch, model_turn_id):
+                self._ctx.run.semantic_interruption = None
         if isinstance(model_result.get("error_code"), str):
             self._fail_response_from_model_error(model_result)
             if model_result.get("end_of_turn") is True and not session.capabilities.supports_core_resumable_request:
@@ -1751,7 +1818,6 @@ class ModelChannel:
                     response_id=speech_response_id if isinstance(speech_response_id, str) else None,
                 )
             return close_reason, True
-        model_turn_id = coerce_int(model_result.get("model_turn_id"))
         if model_result.get("continue_with_partial_input") is True and model_turn_id is not None:
             self._ctx.run.partial_input_continuation_turn = (session.epoch, model_turn_id)
         if model_result.get("requires_stage_handoff") is True or model_result.get("requires_tts_stage") is True:

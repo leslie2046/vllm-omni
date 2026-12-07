@@ -19,9 +19,50 @@ from collections.abc import Mapping
 import numpy as np
 import pybase64 as base64
 
-from vllm_omni.engine.duplex.config import DuplexOverlapPolicy
+from vllm_omni.engine.duplex.config import DEFAULT_INTERRUPTION_DURATION_MS, DuplexOverlapPolicy
 from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
 from vllm_omni.protocol.duplex import base64_decoded_size
+
+
+def interruption_mode(plugin: object, session: DuplexEngineSession) -> str | None:
+    if not getattr(plugin, "supports_omniduplex_interruption", False):
+        return None
+    return str(session.config.extra_body.get("interruption_mode", "semantic"))
+
+
+def aura_interruption_decision(
+    session: DuplexEngineSession,
+    mode: str,
+    *,
+    is_speech: bool,
+    continuous_speech_ms: int | None,
+    duration_ms: int,
+) -> dict[str, object]:
+    """Only Instant and Duration can cancel on audio input alone."""
+    if continuous_speech_ms is None and mode == "duration":
+        # Client-owned VAD sends contiguous speech/silence appends.
+        if is_speech:
+            session.accumulate_overlap_speech(duration_ms)
+        else:
+            session.reset_overlap_speech()
+        continuous_speech_ms = session.overlap_speech_ms
+    duration = session.config.extra_body.get("interruption_duration_ms", DEFAULT_INTERRUPTION_DURATION_MS)
+    threshold = duration if isinstance(duration, int) else DEFAULT_INTERRUPTION_DURATION_MS
+    interrupt = is_speech and (
+        (mode == "instant" and continuous_speech_ms != 0)
+        or (mode == "duration" and (continuous_speech_ms or 0) >= threshold)
+    )
+    return {
+        "action": "barge_in" if interrupt else "listen",
+        "reason": f"aura_interruption_{mode}",
+        "cancel_reason": f"interruption_{mode}",
+        "duration_ms": duration_ms,
+        "overlap_speech_ms": continuous_speech_ms,
+        "buffer_audio": is_speech,
+        "preserve_realtime_input": True,
+        "defer_runtime_append": False,
+        "force_listen": False,
+    }
 
 
 def decide(

@@ -149,11 +149,18 @@ def validate_realtime_turn_detection(session_payload: Mapping[str, object]) -> s
             value = turn_detection.get(name)
             if value is not None and not _valid_vad_number(value, minimum=0):
                 return f"{field}.{name} must be a non-negative number"
-        if turn_detection.get("interrupt_response", True) is not True:
+        interrupt_response = turn_detection.get("interrupt_response", True)
+        extra_body = session_payload.get("extra_body")
+        has_interruption_mode = isinstance(extra_body, Mapping) and "interruption_mode" in extra_body
+        if interrupt_response is not True and not (interrupt_response is False and has_interruption_mode):
             return (
                 f"{field}.interrupt_response=false is unsupported; use turn_detection=null for model-owned listen/speak"
             )
-    desired_policy = "barge_in_on_speech" if turn_detection is not None else "listen_only"
+    desired_policy = (
+        "barge_in_on_speech"
+        if isinstance(turn_detection, dict) and turn_detection.get("interrupt_response", True)
+        else "listen_only"
+    )
     overlap_policy = session_payload.get("overlap_policy")
     if isinstance(overlap_policy, str) and overlap_policy != desired_policy:
         return f"overlap_policy={overlap_policy!r} conflicts with turn_detection; expected {desired_policy!r}"
@@ -193,7 +200,7 @@ class TurnDetectionConfig:
 
     @property
     def overlap_policy(self) -> str:
-        return "barge_in_on_speech"
+        return "barge_in_on_speech" if self.interrupt_response else "listen_only"
 
     def build_detector(
         self,
@@ -274,6 +281,7 @@ class TurnDetectionResult:
     #: Internal diagnostics, emitted on candidate evaluation and final commit only.
     semantic_decision: SemanticDecision | None = None
     commit_reason: Literal["semantic_complete", "silence_timeout"] | None = None
+    continuous_speech_ms: int = 0
 
     def as_payload(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -347,6 +355,7 @@ def _segment_steps(
                 turn_evaluations=accumulated.turn_evaluations + result.turn_evaluations,
                 semantic_decision=result.semantic_decision or accumulated.semantic_decision,
                 commit_reason=result.commit_reason,
+                continuous_speech_ms=max(accumulated.continuous_speech_ms, result.continuous_speech_ms),
             )
         accumulated = result
         if result.should_commit or offset == samples.size:
@@ -445,6 +454,7 @@ class ServerTurnDetector:
             audio_end_ms=result.speech_end_ms,
             should_commit=bool(result.speech_stopped and not result.speech_active),
             create_response=self.config.create_response,
+            continuous_speech_ms=result.continuous_speech_ms,
         )
         if detected.should_commit:
             self.reset()
@@ -700,6 +710,7 @@ class SemanticTurnDetector:
             turn_evaluations=evaluations,
             semantic_decision=decision,
             commit_reason=commit_reason,
+            continuous_speech_ms=inner.continuous_speech_ms,
         )
         if commit:
             self.reset()
