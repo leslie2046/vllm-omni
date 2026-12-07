@@ -672,3 +672,15 @@ def test_vision_follow_stage0_text_is_not_shown_as_user_speech() -> None:
     assert plugin.user_transcript(stage_id=0, output=output, prompt=prompt, finished=True) is None
     assert plugin.user_transcript(stage_id=1, output=output, prompt=prompt, finished=True) is None
     assert plugin.user_transcript(stage_id=0, output=output, prompt=prompt, finished=False) is None
+
+
+def test_aura_v2_accepts_audio_only_and_keeps_video_only_support() -> None:
+    plugin = AuraDuplexPlugin(_encode_audio)
+    plugin.configure_sampling_params(
+        runtime_config={},
+        defaults=(SamplingParams(), SamplingParams(stop_token_ids=[248070]), SamplingParams(), SamplingParams()),
+    )
+    caps = plugin.capabilities(max_sessions=1)
+    assert caps.validate_append_modalities(has_audio=True, has_video=False) is None
+    assert caps.validate_append_modalities(has_audio=False, has_video=True) is None
+    assert caps.validate_append_modalities(has_audio=False, has_video=False) is not None

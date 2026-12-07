@@ -6,7 +6,7 @@ from __future__ import annotations
 from vllm_omni.engine.duplex.config import DuplexCapabilities
 
 
-def aura_duplex_capabilities(*, max_sessions: int = 1) -> DuplexCapabilities:
+def aura_duplex_capabilities(*, max_sessions: int = 1, video_optional: bool = False) -> DuplexCapabilities:
     """AURA turn-commit duplex capabilities (not MiniCPM resident append)."""
     supports_multi_session = max_sessions > 1
     return DuplexCapabilities(
@@ -34,9 +34,9 @@ def aura_duplex_capabilities(*, max_sessions: int = 1) -> DuplexCapabilities:
         function_call_output_continuation="client_response_create",
         max_tools=None,
         clears_function_call_block_on_user_commit=True,
-        # Video required, audio optional (vision-only / silent+frames legal).
-        required_input_modalities=frozenset({"video"}),
-        optional_input_modalities=frozenset({"audio"}),
+        # AURA v2 can use a text-only Thinker prompt after speech transcription.
+        required_input_modalities=frozenset() if video_optional else frozenset({"video"}),
+        optional_input_modalities=frozenset({"audio", "video"}) if video_optional else frozenset({"audio"}),
         supports_stage_connector_handoff=False,
         supports_independent_io_streams=True,
         supports_realtime_endpoint=True,

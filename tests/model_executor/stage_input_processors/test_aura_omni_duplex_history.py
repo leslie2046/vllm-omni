@@ -327,3 +327,19 @@ def test_commit_turn_cleans_assistant_text_like_native() -> None:
     ]
     assert "<|im_end|><|im_end|>" not in history.render_prefix()
     drop_session_history("duplex-clean")
+
+
+def test_video_free_speech_and_typed_text_produce_the_same_thinker_prompt() -> None:
+    text = "讲两个笑话。"
+    system = {"aura_system_prompt": "Answer the latest request.", "aura_two_token": True}
+    [spoken] = asr2aura(
+        [_source_output("language Chinese<asr_text>" + text)],
+        prompt=[{"additional_information": {**system, "is_speech": True}}],
+    )
+    [typed] = asr2aura(
+        [_source_output("")],
+        prompt=[{"additional_information": {**system, "is_speech": False, "aura_user_text": text}}],
+    )
+    assert spoken["prompt"] == typed["prompt"]
+    assert "<|video_pad|>" not in spoken["prompt"]
+    assert spoken["multi_modal_data"] == {}

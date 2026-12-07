@@ -533,7 +533,8 @@ def asr2aura(
             transcript = ""
         # OMNIDUPLEX_TYPED_TURNS_V1
         user_text = additional_info.get("aura_user_text")
-        if isinstance(user_text, str) and user_text.strip():
+        typed_turn = isinstance(user_text, str) and bool(user_text.strip())
+        if typed_turn:
             transcript = user_text
         multi_modal_data = {}
         source_multi_modal_data = src_prompt.get("multi_modal_data") or {}
@@ -571,13 +572,27 @@ def asr2aura(
             # v2 (two-token) history carries the training template's empty
             # think block on every assistant turn, like the native gateway.
             history_prefix = history.render_prefix(think_prefix=bool(additional_info.get("aura_two_token")))
-            # OMNIDUPLEX_CONTEXT_V1: real retained history counts, not token estimates.
-            logger.info(
-                "AURA_CONTEXT session=%s history_messages=%d history_chars=%d retained_video_clips=%d pending_video=%d",
-                session_id, len(history.messages), len(history_prefix),
-                len(history.retained_videos()), int(current_video is not None),
-            )
             prior_videos = history.retained_videos()
+            # OMNIDUPLEX_CONTEXT_V1: real retained history counts, not token estimates.
+            input_source = "vision"
+            if tool_followup:
+                input_source = "tool"
+            elif typed_turn:
+                input_source = "typed"
+            elif additional_info.get("is_speech") is True:
+                input_source = "speech"
+            logger.info(
+                "AURA_CONTEXT session=%s turn=%s source=%s input_chars=%d history_messages=%d "
+                "history_chars=%d retained_video_clips=%d pending_video=%d",
+                session_id,
+                additional_info.get("turn_id"),
+                input_source,
+                len(transcript),
+                len(history.messages),
+                len(history_prefix),
+                len(prior_videos),
+                int(current_video is not None),
+            )
             # Native get_vllm_inputs: every retained clip is a <|video_pad|> in
             # order, then this turn. The placeholder on the current user message
             # is only this clip, so pad count matches multi_modal_data["video"].

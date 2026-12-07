@@ -31,8 +31,9 @@ handoff.
 
 ## Supported scope
 
-- Push-to-talk speech plus video frames, and vision-only commits (frames with
-  no speech) for proactive replies; video is required, audio is optional.
+- Speech with optional video frames, and vision-only commits for proactive
+  replies. Each append carries audio, video, or both. A speech-only turn
+  gives the thinker the ASR transcript with no current video placeholder.
 - One ephemeral request per commit (`supports_turn_commit_only`). The next
   commit may start while the previous reply's Talker and Code2Wav still drain
   (`supports_concurrent_turn_requests`).

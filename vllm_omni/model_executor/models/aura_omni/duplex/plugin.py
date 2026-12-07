@@ -786,7 +786,7 @@ class AuraDuplexPlugin(DuplexModelPlugin):
         return AuraServingSessionState()
 
     def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
-        return aura_duplex_capabilities(max_sessions=max_sessions)
+        return aura_duplex_capabilities(max_sessions=max_sessions, video_optional=self._profile is AURA_V2)
 
     def validate_client_extra_body(self, extra_body: object) -> None:
         if extra_body is None:
