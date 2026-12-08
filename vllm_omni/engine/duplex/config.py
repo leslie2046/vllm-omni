@@ -203,8 +203,6 @@ class DuplexCapabilities:
     supports_action_capture: bool = False
     #: Text-only output stops generation before the audio stages.
     supports_text_only_output: bool = False
-    #: Supports arming a one-shot synthesis instruction for the next user turn.
-    supports_next_turn_tts_instruct: bool = False
 
     @property
     def emits_audio(self) -> bool:
@@ -216,7 +214,6 @@ class DuplexCapabilities:
             "supported_output_modalities": sorted(self.supported_output_modalities),
             "default_output_modalities": list(self.default_output_modalities),
             "supports_text_only_output": self.supports_text_only_output,
-            "supports_next_turn_tts_instruct": self.supports_next_turn_tts_instruct,
             "supports_session_adapter": self.supports_session_adapter,
             "supports_model_native_turn_policy": self.supports_model_native_turn_policy,
             "supports_external_turn_signal": self.supports_external_turn_signal,

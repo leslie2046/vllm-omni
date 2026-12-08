@@ -52,14 +52,7 @@ tool calls still work, and the client receives text deltas and
 `response.done` for an answer.
 
 For audio replies, `session.update.session.extra_body.tts_instruct` sets the
-session default. On servers advertising `supports_next_turn_tts_instruct`,
-send `extra_body.tts_next_instruct: {"id": "<unique id>", "instruct": "<text>"}`
-and wait for `session.updated` before speaking or sending text. An empty
-instruction selects the model's default delivery for that turn. The next
-successfully submitted user turn consumes the override, even if AURA
-ultimately stays silent. Vision-only turns do not consume it. A tool follow-up
-inherits the user turn's instruction; subsequent user turns use the session
-default.
+session default.
 
 Stage1 prefix caching is on. The thinker sets `uses_native_kv_cache_only`,
 and the deploy profiles set `mamba_cache_mode: align`, so a hit restores both

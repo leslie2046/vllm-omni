@@ -29,7 +29,6 @@ def aura_duplex_capabilities(*, max_sessions: int = 1, video_optional: bool = Fa
         # not also open a generic typed-text turn.
         supports_text_only_turn=True,
         supports_text_only_output=True,
-        supports_next_turn_tts_instruct=True,
         # Client tools are parsed from Stage1 text and answered by a bare
         # response.create. Leaving tool_mode at "none" rejects that session.
         tool_mode="declared",
