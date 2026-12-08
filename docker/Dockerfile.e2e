@@ -1,0 +1,15 @@
+# Independent native end-to-end runtime; never overlay AURA-specific patches.
+ARG VLLM_OMNI_BASE_IMAGE=vllm/vllm-omni:v0.34.0
+FROM ${VLLM_OMNI_BASE_IMAGE}
+
+# This release's pyproject pins step-audio2, which supplies cosyvoice2.
+# Do not co-install the conflicting legacy stepaudio2-minicpmo distribution.
+RUN python -m pip uninstall -y stepaudio2-minicpmo \
+    && python -m pip install --no-cache-dir "step-audio2==1.0.0" \
+    && python -c "import cosyvoice2"
+
+# Overlay this release-based branch's sources, keeping generated version files.
+COPY vllm_omni/ /tmp/e2e/vllm_omni/
+RUN python -c "import importlib.util, shutil; from pathlib import Path; src = Path('/tmp/e2e/vllm_omni'); dst = Path(importlib.util.find_spec('vllm_omni').origin).parent; shutil.copytree(src, dst, dirs_exist_ok=True)" \
+    && python -m compileall -q /tmp/e2e/vllm_omni \
+    && rm -rf /tmp/e2e
