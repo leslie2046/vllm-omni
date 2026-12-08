@@ -541,7 +541,11 @@ class ModelChannel:
                 session,
                 stage_id=stage_id,
                 fence=fence,
-                final_stage_id=stage_id if remaining_transcription_input is not None else None,
+                final_stage_id=(
+                    stage_id
+                    if remaining_transcription_input is not None
+                    else self._ctx.plugin.response_final_stage_id(session.response_config.resolved_modalities)
+                ),
             )
             if request_context is None:
                 raise RuntimeError("duplex_data_plane_has_no_stage")
@@ -1075,7 +1079,7 @@ class ModelChannel:
         )
         if runtime_config is not None:
             session.replace_runtime_config(runtime_config)
-        drain_result = {"data_plane_outputs": [engine_output]}
+        drain_result = {"data_plane_outputs": [engine_output], "final_stage_id": item.context.final_stage_id}
         close_reason, emitted_response = await self._send_model_output_events(
             drain_result, expected_epoch=expected_epoch, model_turn_id=item.context.model_turn_id
         )

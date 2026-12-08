@@ -41,10 +41,25 @@ handoff.
   client, and answered with a spoken follow-up.
 - Multi-turn context kept per session on Stage1.
 
-It does not claim:
+Realtime clients can use client commits, `server_vad`, or Smart Turn
+(`semantic_vad`) to detect utterance boundaries. OmniDuplex also supports
+typed turns through a user message followed by `response.create`.
 
-- typed text turns (the only text-only turn is the tool follow-up);
-- server-side VAD (the client commits).
+AURA advertises `supports_text_only_output`. With
+`session.update.session.modalities: ["text"]`, the request ends at Thinker.
+Talker and Code2Wav are neither prewarmed nor executed. Silent decisions and
+tool calls still work, and the client receives text deltas and
+`response.done` for an answer.
+
+For audio replies, `session.update.session.extra_body.tts_instruct` sets the
+session default. On servers advertising `supports_next_turn_tts_instruct`,
+send `extra_body.tts_next_instruct: {"id": "<unique id>", "instruct": "<text>"}`
+and wait for `session.updated` before speaking or sending text. An empty
+instruction selects the model's default delivery for that turn. The next
+successfully submitted user turn consumes the override, even if AURA
+ultimately stays silent. Vision-only turns do not consume it. A tool follow-up
+inherits the user turn's instruction; subsequent user turns use the session
+default.
 
 Stage1 prefix caching is on. The thinker sets `uses_native_kv_cache_only`,
 and the deploy profiles set `mamba_cache_mode: align`, so a hit restores both

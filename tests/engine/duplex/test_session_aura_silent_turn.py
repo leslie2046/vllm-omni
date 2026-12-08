@@ -13,7 +13,12 @@ from tests.engine.duplex.test_session_runner import close_harness, open_harness,
 from tests.engine.duplex.test_session_runner_nemotron_voicechat import error_codes, output_item
 from tests.engine.duplex.test_tool_call_ledger import FakeTimerScheduler
 from vllm_omni.engine.duplex import commands
-from vllm_omni.engine.duplex.contracts import ToolCallAbandonReason, abandoned_tool_call_notice
+from vllm_omni.engine.duplex.contracts import (
+    DuplexOutputContext,
+    DuplexRequestIdentity,
+    ToolCallAbandonReason,
+    abandoned_tool_call_notice,
+)
 from vllm_omni.engine.duplex.session import helpers
 from vllm_omni.engine.duplex.session.manager import DuplexSessionManager
 from vllm_omni.model_executor.models.aura_omni.duplex.history import (
@@ -209,4 +214,45 @@ async def test_timed_out_tool_call_settles_so_the_accepted_result_can_follow_up(
         assert rendered.index(expected[0]) < rendered.index(expected[1])
     finally:
         drop_session_history(h.session.session_id)
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["<|respond|>上海明天多云。", SILENT_TEXT, ""])
+async def test_text_only_aura_finishes_at_thinker(text: str) -> None:
+    plugin = AuraDuplexPlugin(lambda *_: pytest.fail("text-only output must not encode audio"))
+    h = await open_harness(plugin=plugin, model="aura", modalities=("text",), stage_count=4)
+    try:
+        item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "上海的天气怎么样？"}]}
+        assert error_codes(await h.run(commands.CreateItem(item=item))) == []
+        assert error_codes(await h.run(commands.CreateResponse())) == []
+        submission = h.port.submissions[-1]
+        context = submission.context
+        assert context.final_stage_id == plugin.stages.aura
+        output = OmniRequestOutput(
+            request_id=context.request_id,
+            finished=True,
+            stage_id=plugin.stages.aura,
+            outputs=[CompletionOutput(index=0, text=text, token_ids=[], cumulative_logprob=None, logprobs=None)],
+        )
+        assert h.runner.on_stage_output(
+            plugin.stages.aura,
+            output,
+            None,
+            request_id=context.request_id,
+            context=DuplexOutputContext(
+                identity=DuplexRequestIdentity(context.session_id, context.fence),
+                final_stage_id=context.final_stage_id,
+                segment_finished=True,
+            ),
+        )
+        events = await h.settle()
+        assert "response.output_audio.delta" not in types(events)
+        if text.startswith("<|respond|>"):
+            assert "response.output_text.delta" in types(events)
+            assert types(events).count("response.done") == 1
+        else:
+            assert "response.listen" in types(events)
+        assert h.session.active_response_id is None
+    finally:
         await close_harness(h)

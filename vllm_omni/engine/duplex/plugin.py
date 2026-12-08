@@ -643,6 +643,11 @@ class DuplexModelPlugin(ABC):
         """Select the entry stage for one append before reserving its request."""
         return 0
 
+    def response_final_stage_id(self, modalities: list[str]) -> int | None:
+        """Select a shorter response pipeline when the requested outputs allow it."""
+        del modalities
+        return None
+
     def split_transcription_input(self, payload: object) -> tuple[object, dict[str, object] | None]:
         """Separate the next ASR-only input from a batched response input.
 

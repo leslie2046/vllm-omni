@@ -260,9 +260,13 @@ class AuraDataPlaneSession(DuplexDataPlane):
         if not isinstance(outputs, list):
             return
         for output in outputs:
-            yield from self.project_output(output, context=context)
+            yield from self.project_output(
+                output, context=context, text_only=result.get("final_stage_id") == self._stages.aura
+            )
 
-    def project_output(self, result: object, *, context: object | None = None) -> Iterator[dict[str, object]]:
+    def project_output(
+        self, result: object, *, context: object | None = None, text_only: bool = False
+    ) -> Iterator[dict[str, object]]:
         response_format, speed = _requested_audio_format(context)
         request_id = getattr(result, "request_id", None)
         if not isinstance(request_id, str) or not request_id:
@@ -351,9 +355,11 @@ class AuraDataPlaneSession(DuplexDataPlane):
         # CompletionOutput.finished is true on every Code2Wav chunk and must
         # not close the duplex turn (runner would then drop via is_terminal).
         finished = bool(outer_finished or getattr(output, "finished", False))
+        thinker_finished = finished and stage_id == self._stages.aura
+        if text_only and thinker_finished and not state.text_sent and not state.respond_projected:
+            state.silent = True
         if (
-            finished
-            and stage_id == self._stages.aura
+            thinker_finished
             and not state.silent
             and not state.context_committed
             and state.text_sent
@@ -395,6 +401,10 @@ class AuraDataPlaneSession(DuplexDataPlane):
                         aura_function_call=call,
                         aura_tool_call_ends_turn=not speech and index == len(calls) - 1,
                     )
+                if text_only and not speech:
+                    # The last tool call closed the turn; it owns its terminal event.
+                    state.terminal = True
+                    return
             elif not _speech_text(state.text_sent):
                 # Grounding box only. The client already has the tokens to
                 # draw. Do not wait for Talker; abort the prewarmed seats.
@@ -408,6 +418,17 @@ class AuraDataPlaneSession(DuplexDataPlane):
                     abort_data_plane_request=True,
                 )
                 return
+        if text_only and thinker_finished and not state.silent:
+            state.terminal = True
+            yield _event(
+                stage_role="thinker",
+                is_listen=False,
+                data_plane_request_id=request_id,
+                text="",
+                end_of_turn=True,
+            )
+            return
+
         is_final_audio_stage = stage_id is None or stage_id >= self._stages.code2wav
         mm = _multimodal(output, completion)
         audio = _audio_value(mm)

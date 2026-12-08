@@ -54,7 +54,8 @@ from vllm_omni.model_executor.stage_input_processors.aura_omni import (
 # The live family is ``AuraDuplexPlugin._profile``, chosen from stage stop ids.
 AURA_SILENT_TOKEN_ID = AURA_V1.silent_id
 
-_PRIVATE_KEYS = frozenset(
+_TTS_STATE_KEYS = frozenset({"aura_next_tts_instruct", "aura_consumed_tts_id", "aura_tool_tts_instruct"})
+_PRIVATE_KEYS = _TTS_STATE_KEYS | frozenset(
     {
         "aura_system_prompt",
         "aura_history_revision",
@@ -193,6 +194,9 @@ class AuraDuplexPlugin(DuplexModelPlugin):
     def input_stage_id(self, payload: object) -> int:
         return self.stages.asr
 
+    def response_final_stage_id(self, modalities: list[str]) -> int | None:
+        return None if "audio" in modalities else self.stages.aura
+
     def startup_warmup_turn(self) -> dict[str, object] | None:
         # A missing clip (e.g. a build without package data) keeps the shared tone.
         if not _WARMUP_REQUEST_PCM.is_file():
@@ -285,7 +289,7 @@ class AuraDuplexPlugin(DuplexModelPlugin):
         final: bool,
         sampling_params: object,
     ) -> DuplexAppendPlan:
-        del session_config, seq, turn_seq, sampling_params
+        del seq, turn_seq, sampling_params
 
         def _skip() -> DuplexAppendPlan:
             return DuplexAppendPlan(
@@ -390,12 +394,24 @@ class AuraDuplexPlugin(DuplexModelPlugin):
             "prompt": asr_prompt if has_audio else "",
             "multi_modal_data": multi_modal_data,
             "additional_information": additional_information,
+            "_aura_tool_tts_instruct": None,
         }
         if is_speech or typed_turn:
             # A new utterance drops results of a batch that never got its
             # follow-up (round cap, or the user spoke over the tools).
             prompt["_aura_tool_pending_consumed"] = True
             prompt["_aura_tool_rounds"] = 0
+            pending_tts = runtime_config.get("aura_next_tts_instruct")
+            modalities = session_config.get("modalities", ["text", "audio"])
+            if (
+                isinstance(modalities, list)
+                and "audio" in modalities
+                and isinstance(pending_tts, dict)
+                and pending_tts["id"] != runtime_config.get("aura_consumed_tts_id")
+            ):
+                additional_information["tts_instruct"] = pending_tts["instruct"]
+                prompt["_aura_consumed_tts_id"] = pending_tts["id"]
+                prompt["_aura_tool_tts_instruct"] = pending_tts["instruct"]
         return DuplexAppendPlan(prompt=prompt)
 
     def _plan_tool_followup(
@@ -447,6 +463,9 @@ class AuraDuplexPlugin(DuplexModelPlugin):
             "tts_language": runtime_config.get("tts_language", "Chinese"),
             "tts_speaker": runtime_config.get("tts_speaker", "Vivian"),
         }
+        tool_instruct = runtime_config.get("aura_tool_tts_instruct")
+        if isinstance(tool_instruct, str):
+            additional_information["tts_instruct"] = tool_instruct
         tools = runtime_config.get("aura_tools")
         if tools:
             additional_information["aura_tools"] = tools
@@ -774,13 +793,15 @@ class AuraDuplexPlugin(DuplexModelPlugin):
         return updated
 
     def runtime_patch_for_submitted_prompt(self, prompt: dict[str, object]) -> Mapping[str, object] | None:
-        if "_aura_tool_pending_consumed" not in prompt:
-            return None
-        prompt.pop("_aura_tool_pending_consumed")
-        patch: dict[str, object] = {"aura_tool_pending": None, "aura_tool_batch": None}
+        patch: dict[str, object] = {}
+        if prompt.pop("_aura_tool_pending_consumed", False):
+            patch.update(aura_tool_pending=None, aura_tool_batch=None)
         if "_aura_tool_rounds" in prompt:
             patch["aura_tool_rounds"] = prompt.pop("_aura_tool_rounds")
-        return patch
+        for key in ("aura_consumed_tts_id", "aura_tool_tts_instruct"):
+            if f"_{key}" in prompt:
+                patch[key] = prompt.pop(f"_{key}")
+        return patch or None
 
     def create_session_state(self) -> AuraServingSessionState:
         return AuraServingSessionState()
@@ -793,6 +814,20 @@ class AuraDuplexPlugin(DuplexModelPlugin):
             return
         if not isinstance(extra_body, dict):
             raise DuplexRuntimeConfigError("AURA duplex extra_body must be an object")
+        next_tts = extra_body.get("tts_next_instruct")
+        if "tts_next_instruct" in extra_body and (
+            not isinstance(next_tts, dict)
+            or not isinstance(next_tts.get("id"), str)
+            or not 0 < len(next_tts["id"]) <= 128
+            or not isinstance(next_tts.get("instruct"), str)
+            or len(next_tts["instruct"]) > 1000
+        ):
+            raise DuplexRuntimeConfigError(
+                "tts_next_instruct requires a nonempty id and an instruct string of up to 1000 characters",
+                code="invalid_tts_next_instruct",
+            )
+        if _TTS_STATE_KEYS.intersection(extra_body):
+            raise DuplexRuntimeConfigError("AURA one-shot TTS runtime state is server-owned")
         if "interruption_mode" in extra_body and extra_body["interruption_mode"] not in AURA_INTERRUPTION_MODES:
             raise DuplexRuntimeConfigError("interruption_mode must be instant, duration, semantic or disabled")
         if "interruption_early_barge_in" in extra_body and type(extra_body["interruption_early_barge_in"]) is not bool:
@@ -819,6 +854,8 @@ class AuraDuplexPlugin(DuplexModelPlugin):
             "tts_language": str(extra.get("tts_language") or "Chinese"),
             "tts_speaker": str(extra.get("tts_speaker") or "Vivian"),
         }
+        if "tts_next_instruct" in extra:
+            runtime["aura_next_tts_instruct"] = extra["tts_next_instruct"]
         tools = chat_template_tools(extra.get("realtime_tools"))
         if tools:
             runtime["aura_tools"] = tools
@@ -854,6 +891,8 @@ class AuraDuplexPlugin(DuplexModelPlugin):
         updated["aura_two_token"] = self._profile is AURA_V2
         updated["omniduplex_max_tokens"] = config.max_tokens
         updated["omniduplex_temperature"] = config.temperature
+        if "tts_next_instruct" in extra:
+            updated["aura_next_tts_instruct"] = extra["tts_next_instruct"]
         tools = chat_template_tools(extra.get("realtime_tools"))
         if tools:
             updated["aura_tools"] = tools
