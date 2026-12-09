@@ -376,7 +376,7 @@ class Session:
                         timeout=C["response_judge"]["timeout_ms"]/1000,
                         json={"model": C["response_judge"]["model"],
                               "messages": judge_messages(C["response_judge"]["system_prompt"], self.history, text),
-                              "temperature": 0, "max_tokens": 4, "chat_template_kwargs": {"enable_thinking": False}})
+                              "temperature": 0, "top_p": 1, "max_tokens": 1, "chat_template_kwargs": {"enable_thinking": False}})
                     j.raise_for_status()
                     yes = judge_label(j.json()["choices"][0]["message"]["content"]) == "YES"
                 except Exception:
