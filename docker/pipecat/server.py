@@ -338,7 +338,11 @@ class Session:
             raise ValueError("Reconnect to change cascade settings")
         ex = s.get("extra_body") or {}
         llm_url, llm_headers, llm_router, llm_key = resolve_llm_connection(ex)
+        timeout = ex.get("cascade_tool_timeout_s", C["tools"]["timeout_secs"])
+        if type(timeout) not in (int, float) or not 1 <= timeout <= 300:
+            raise ValueError("Tool timeout must be between 1 and 300 seconds")
         self.settings = {
+            "tool_timeout": timeout,
             "smart": bool(ex.get("smart_turn_enabled", C["smart_turn"]["enabled"])),
             "judge": bool(ex.get("response_judge_enabled", C["response_judge"]["enabled"])),
             "judge_config": judge_config(ex),
@@ -790,7 +794,7 @@ class Session:
         await self.emit("response.done", response={"id": rid, "status": status})
 
     async def expire_tools(self, rid):
-        await asyncio.sleep(C["tools"]["timeout_secs"])
+        await asyncio.sleep(self.settings["tool_timeout"])
         if self.rid == rid and self.pending_tools:
             for call_id in list(self.pending_tools):
                 if self.pending_tools[call_id] is None:
