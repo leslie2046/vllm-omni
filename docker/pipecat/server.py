@@ -6,12 +6,13 @@ import base64
 import collections
 import io
 import json
+import logging
 import os
 import re
 import time
 import uuid
 import wave
-from contextlib import suppress
+from contextlib import suppress, nullcontext
 
 import httpx
 import yaml
@@ -30,6 +31,9 @@ ASR = os.getenv("PIPECAT_ASR_URL", "http://asr:8095/v1").rstrip("/")
 TTS = os.getenv("PIPECAT_TTS_URL", "http://tts:8096/v1").rstrip("/")
 KEY = os.getenv("PIPECAT_ROUTER_API_KEY", "")
 HEADERS = {"Authorization": "Bearer " + KEY} if KEY else {}
+LOG = logging.getLogger("uvicorn.error")
+TTS_DEBUG = os.getenv("PIPECAT_TTS_DEBUG", "0") == "1"
+TTS_DEBUG_DIR = os.getenv("PIPECAT_TTS_DEBUG_DIR", "")
 app = FastAPI()
 slots = asyncio.Semaphore(C["gateway"]["max_sessions"])
 
@@ -44,6 +48,39 @@ def wav(pcm):
         w.setframerate(16000)
         w.writeframes(pcm)
     return b.getvalue()
+
+def spoken_text(text):
+    text = re.sub(r"```[\s\S]*?```", "", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"(?m)^\s*(?:#{1,6}|[-*+] |\d+[.)] )\s*", "", text)
+    return re.sub(r"\s+", " ", text.replace("**", "").replace("__", "").replace("`", "")).strip()
+
+def split_speech(buffer, final=False):
+    # Prefer complete clauses; do not synthesize isolated greetings or punctuation
+    # until a longer clause arrives, unless this is the final flush.
+    result = []
+    while buffer:
+        boundary = next((m.end() for m in re.finditer(r"[。！？!?；;\n]+", buffer)
+                         if len(spoken_text(buffer[:m.end()])) >= 12), None)
+        if boundary is None and len(buffer) >= 96:
+            candidates = [m.end() for m in re.finditer(r"[，、,。！？!?；;：:\s]", buffer[:96])
+                          if m.end() >= 32]
+            boundary = candidates[-1] if candidates else 96
+        if boundary is None:
+            if not final:
+                break
+            boundary = len(buffer)
+        text = spoken_text(buffer[:boundary])
+        buffer = buffer[boundary:]
+        if text and any(ch.isalnum() for ch in text):
+            result.append(text)
+    return result, buffer
+
+async def check_response(r):
+    if r.is_error:
+        detail = (await r.aread()).decode("utf-8", errors="replace")[:1500]
+        raise RuntimeError(f"HTTP {r.status_code}: {detail}")
+    r.raise_for_status()
 
 def elapsed(start):
     return round((time.monotonic() - start) * 1000)
@@ -276,27 +313,55 @@ class Session:
         self.task = asyncio.create_task(self.reply())
 
     async def synthesize(self, queue, rid):
+        index = 0
         while (text := await queue.get()) is not None:
+            index += 1
             start = time.monotonic()
-            body = {"model": C["tts"]["model"], "input": text, "voice": self.settings["speaker"],
-                    "language": self.settings["language"], "instructions": self.settings["instruct"],
+            body = {"model": C["tts"]["model"], "input": text, "voice": self.settings["speaker"].strip().lower(),
+                    "language": self.settings["language"],
                     "stream": True, "stream_format": "audio", "response_format": "pcm"}
+            if self.settings["instruct"].strip():
+                body["instructions"] = self.settings["instruct"]
+            if TTS_DEBUG:
+                LOG.info("TTS %s/%d voice=%s language=%s text=%r", rid, index,
+                         body["voice"], body["language"], text)
             first = True
             tail = b""
-            async with self.h.stream("POST", TTS + "/audio/speech", json=body) as r:
-                r.raise_for_status()
-                async for chunk in r.aiter_bytes():
-                    chunk = tail + chunk
-                    tail = chunk[len(chunk)//2*2:]
-                    chunk = chunk[:len(chunk)//2*2]
-                    if not chunk:
-                        continue
-                    if first:
-                        await self.metric("tts_first_audio", start, response_id=rid)
-                        first = False
-                    self.audio_pending_ms += len(chunk)/48
-                    await self.emit("response.output_audio.delta", response_id=rid, item_id=rid, sample_rate_hz=24000,
-                                    delta=base64.b64encode(chunk).decode())
+            total = 0
+            dump = nullcontext(None)
+            if TTS_DEBUG_DIR:
+                os.makedirs(TTS_DEBUG_DIR, mode=0o700, exist_ok=True)
+                dump = wave.open(os.path.join(TTS_DEBUG_DIR, f"{rid}-{index:03d}.wav"), "wb")
+            with dump as audio:
+                if audio:
+                    audio.setnchannels(1)
+                    audio.setsampwidth(2)
+                    audio.setframerate(24000)
+                async with self.h.stream("POST", TTS + "/audio/speech", json=body) as r:
+                    await check_response(r)
+                    content_type = r.headers.get("content-type", "").lower()
+                    if any(x in content_type for x in ("json", "event-stream", "text/", "audio/wav", "audio/x-wav")):
+                        raise RuntimeError(f"Expected raw PCM, got {content_type}")
+                    async for chunk in r.aiter_bytes():
+                        chunk = tail + chunk
+                        tail = chunk[len(chunk)//2*2:]
+                        chunk = chunk[:len(chunk)//2*2]
+                        if not chunk:
+                            continue
+                        if first:
+                            await self.metric("tts_first_audio", start, response_id=rid)
+                            first = False
+                        total += len(chunk)
+                        if audio:
+                            audio.writeframesraw(chunk)
+                        self.audio_pending_ms += len(chunk)/48
+                        await self.emit("response.output_audio.delta", response_id=rid, item_id=rid, sample_rate_hz=24000,
+                                        delta=base64.b64encode(chunk).decode())
+                    if tail:
+                        raise RuntimeError("TTS returned an incomplete PCM16 sample")
+                    if TTS_DEBUG:
+                        LOG.info("TTS %s/%d type=%s bytes=%d duration_ms=%.1f", rid, index,
+                                 content_type, total, total/48)
             await self.metric("tts_segment", start, response_id=rid)
 
     async def reply(self):
@@ -317,7 +382,7 @@ class Session:
             if self.settings["tools"] and self.tool_round < C["tools"]["max_rounds"]:
                 body.update(tools=self.settings["tools"], tool_choice="auto")
             async with self.h.stream("POST", ROUTER + "/chat/completions", headers=HEADERS, json=body) as r:
-                r.raise_for_status()
+                await check_response(r)
                 async for line in r.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -336,9 +401,9 @@ class Session:
                         await self.emit("response.output_text.delta", response_id=rid, delta=part)
                         if worker:
                             segment += part
-                            if re.search(r"[。！？!?；;\n]", segment) or len(segment) >= 80:
-                                await queue.put(segment)
-                                segment = ""
+                            segments, segment = split_speech(segment)
+                            for phrase in segments:
+                                await queue.put(phrase)
                     for tc in delta.get("tool_calls") or []:
                         i = tc["index"]
                         call = calls.setdefault(i, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
@@ -347,8 +412,9 @@ class Session:
                         for k in ("name", "arguments"):
                             call["function"][k] += (tc.get("function") or {}).get(k) or ""
             if worker:
-                if segment.strip():
-                    await queue.put(segment)
+                segments, segment = split_speech(segment, final=True)
+                for phrase in segments:
+                    await queue.put(phrase)
                 await queue.put(None)
                 await worker
             if calls:
@@ -369,6 +435,7 @@ class Session:
             raise
         except Exception as e:
             status = "failed"
+            LOG.warning("Generation failed for %s: %s", rid, e)
             await self.emit("error", error={"message": "Generation: " + str(e), "code": "generation_failed"})
         finally:
             if worker and not worker.done():
