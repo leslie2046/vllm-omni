@@ -53,6 +53,29 @@ def wav(pcm):
         w.writeframes(pcm)
     return b.getvalue()
 
+def take_sentences(buffer, final=False):
+    """Release sentence-sized text increments without changing their contents."""
+    chunks = []
+    start = 0
+    i = 0
+    while i < len(buffer):
+        ch = buffer[i]
+        if ch in "。！？!?\n" or (ch == "." and i + 1 < len(buffer) and buffer[i + 1].isspace()):
+            end = i + 1
+            while end < len(buffer) and buffer[end] in "。！？!?\n\"'”’」』）)]":
+                end += 1
+            chunks.append(buffer[start:end])
+            start = end
+            i = end
+        else:
+            i += 1
+    rest = buffer[start:]
+    if final and rest:
+        chunks.append(rest)
+        rest = ""
+    return chunks, rest
+
+
 def normalize_llm_url(value):
     if not isinstance(value, str) or len(value) > 2048:
         raise ValueError("Invalid LLM Base URL")
@@ -489,6 +512,7 @@ class Session:
         queue = asyncio.Queue()
         worker = asyncio.create_task(self.synthesize(queue, rid)) if self.settings["audio"] else None
         text = ""
+        tts_pending = ""
         calls = {}
         started = time.monotonic()
         status = "completed"
@@ -524,7 +548,10 @@ class Session:
                         if worker:
                             if worker.done():
                                 await worker
-                            await queue.put(part)
+                            tts_pending += part
+                            sentences, tts_pending = take_sentences(tts_pending)
+                            for sentence in sentences:
+                                await queue.put(sentence)
                     for tc in delta.get("tool_calls") or []:
                         i = tc["index"]
                         call = calls.setdefault(i, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
@@ -533,6 +560,9 @@ class Session:
                         for k in ("name", "arguments"):
                             call["function"][k] += (tc.get("function") or {}).get(k) or ""
             if worker:
+                sentences, tts_pending = take_sentences(tts_pending, final=True)
+                for sentence in sentences:
+                    await queue.put(sentence)
                 await queue.put(None)
                 await worker
             if calls:
