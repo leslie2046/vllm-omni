@@ -117,6 +117,67 @@ def resolve_llm_connection(extra):
     return url, ({"Authorization": "Bearer " + key} if key else {}), url == normalize_llm_url(ROUTER), key
 
 
+# Only explicit, validated sampling parameters can be forwarded.
+LLM_STANDARD_PARAMS = {
+    "temperature": (0, 2, False),
+    "top_p": (0, 1, False),
+    "max_tokens": (1, 4096, True),
+    "frequency_penalty": (-2, 2, False),
+    "presence_penalty": (-2, 2, False),
+    "seed": (-(2**31), 2**31-1, True),
+}
+LLM_VLLM_PARAMS = {
+    "top_k": (-1, 2147483647, True),
+    "min_p": (0, 1, False),
+    "repetition_penalty": (0.01, 2, False),
+}
+
+
+def resolve_llm_sampling(session, extra, local_router):
+    # Absent object means legacy client; an explicit empty object means omit all.
+    if "cascade_llm_params" not in extra:
+        raw = {
+            "temperature": session.get("temperature", C["llm"]["temperature"]),
+            "top_p": C["llm"]["top_p"],
+            "max_tokens": session.get("max_response_output_tokens", C["llm"]["max_tokens"]),
+        }
+        if local_router:
+            raw["enable_thinking"] = C["llm"]["enable_thinking"]
+    else:
+        raw = extra["cascade_llm_params"]
+    if not isinstance(raw, dict):
+        raise ValueError("cascade_llm_params must be an object")
+    mode = extra.get("cascade_llm_extensions", "vllm" if local_router else "standard")
+    if mode not in ("standard", "vllm"):
+        raise ValueError("Invalid LLM extension protocol")
+    ranges = dict(LLM_STANDARD_PARAMS)
+    if mode == "vllm":
+        ranges.update(LLM_VLLM_PARAMS)
+    body = {}
+    for name, value in raw.items():
+        if name == "enable_thinking" and mode == "vllm":
+            if type(value) is not bool:
+                raise ValueError("enable_thinking must be boolean")
+            body["chat_template_kwargs"] = {"enable_thinking": value}
+            continue
+        if name == "reasoning_effort" and mode == "standard":
+            if value not in ("none", "minimal", "low", "medium", "high", "xhigh"):
+                raise ValueError("Invalid reasoning_effort")
+            body[name] = value
+            continue
+        if name not in ranges:
+            raise ValueError("Unsupported LLM parameter for selected protocol: " + str(name))
+        lo, hi, integer = ranges[name]
+        if type(value) not in (int, float) or not lo <= value <= hi:
+            raise ValueError("Invalid LLM parameter: " + name)
+        if integer and type(value) is not int:
+            raise ValueError(name + " must be an integer")
+        if name == "top_k" and value == 0:
+            raise ValueError("top_k must be -1 or positive")
+        body[name] = value
+    return body
+
+
 async def check_response(r):
     if r.is_error:
         detail = (await r.aread()).decode("utf-8", errors="replace")[:1500]
@@ -210,8 +271,7 @@ class Session:
             "llm_headers": llm_headers,
             "llm_router": llm_router,
             "llm_key": llm_key,
-            "temperature": float(s.get("temperature", C["llm"]["temperature"])),
-            "max_tokens": int(s.get("max_response_output_tokens", C["llm"]["max_tokens"])),
+            "llm_params": resolve_llm_sampling(s, ex, llm_router),
             "speaker": ex.get("tts_speaker", C["tts"]["speaker"]),
             "language": ex.get("tts_language", C["tts"]["language"]),
             "instruct": ex.get("tts_instruct", ""),
@@ -224,8 +284,6 @@ class Session:
             raise ValueError("Native incremental TTS requires Chinese or English; select an explicit synthesis language")
         if self.settings["mode"] not in ("instant", "semantic", "disabled"):
             raise ValueError("Invalid interruption mode")
-        if not 0 <= self.settings["temperature"] <= 2 or not 1 <= self.settings["max_tokens"] <= 4096:
-            raise ValueError("Invalid LLM sampling settings")
         self.configured = True
         public = {"id": self.sid, "model": "pipecat-cascade", "output_modalities": ["text", "audio"] if self.settings["audio"] else ["text"],
                   "capabilities": {"supports_text_only_output": True, "supports_barge_in": True}}
@@ -518,10 +576,7 @@ class Session:
         status = "completed"
         try:
             body = {"model": self.settings["model"], "messages": [{"role": "system", "content": self.settings["prompt"]}] + self.history,
-                    "temperature": self.settings["temperature"], "top_p": C["llm"]["top_p"],
-                    "max_tokens": self.settings["max_tokens"], "stream": True}
-            if self.settings["llm_router"]:
-                body["chat_template_kwargs"] = {"enable_thinking": C["llm"]["enable_thinking"]}
+                    "stream": True, **self.settings["llm_params"]}
             if self.settings["tools"] and self.tool_round < C["tools"]["max_rounds"]:
                 body.update(tools=self.settings["tools"], tool_choice="auto")
             async with self.h.stream("POST", self.settings["llm_url"] + "/chat/completions",
