@@ -130,6 +130,8 @@ class Session:
         self.residue = b""
         self.active = False
         self.speech = False
+        self.last_speech_at = None
+        self.smart_ms = 0
         self.configured = False
         self.history = []
         self.pending_tools = {}
@@ -214,11 +216,14 @@ class Session:
     async def frame(self, chunk):
         state = await self.vad.analyze_audio(chunk)
         speech = state in (VADState.SPEAKING, VADState.STARTING)
+        frame_at = time.monotonic()
         if not self.active:
             self.pre.append(chunk)
             if state != VADState.SPEAKING:
                 return
             self.active = True
+            self.last_speech_at = frame_at
+            self.smart_ms = 0
             self.frames = list(self.pre)
             self.pre.clear()
             self.smart.clear()
@@ -231,6 +236,8 @@ class Session:
                 await self.cancel_reply("interruption_instant")
             return
         self.frames.append(chunk)
+        if speech:
+            self.last_speech_at = frame_at
         end = self.smart.append_audio(chunk, speech)
         if len(self.frames) * 0.032 >= C["gateway"]["max_turn_seconds"]:
             await self.commit()
@@ -240,6 +247,7 @@ class Session:
             start = time.monotonic()
             if self.settings["smart"]:
                 result, metric = await self.smart.analyze_end_of_turn()
+                self.smart_ms += elapsed(start)
                 await self.metric("smart_turn", start, complete=result == EndOfTurnState.COMPLETE,
                                   probability=getattr(metric, "probability", None))
                 if result == EndOfTurnState.COMPLETE:
@@ -251,6 +259,9 @@ class Session:
     async def commit(self):
         if not self.active:
             return
+        committed_at = time.monotonic()
+        speech_end = self.last_speech_at or committed_at
+        smart_ms = self.smart_ms
         pcm = b"".join(self.frames)
         self.frames = []
         self.active = self.speech = False
@@ -259,10 +270,11 @@ class Session:
         generation = self.generation
         if self.analysis and not self.analysis.done():
             self.analysis.cancel()
-        self.analysis = asyncio.create_task(self.transcribe(pcm, generation))
+        self.analysis = asyncio.create_task(self.transcribe(pcm, generation, committed_at, speech_end, smart_ms))
 
-    async def transcribe(self, pcm, generation):
+    async def transcribe(self, pcm, generation, committed_at, speech_end, smart_ms):
         item = uid("item")
+        announced = False
         start = time.monotonic()
         try:
             r = await self.h.post(ASR + "/audio/transcriptions",
@@ -272,6 +284,18 @@ class Session:
             text = r.json()["text"].strip()
             if generation != self.generation:
                 return
+            asr_done = time.monotonic()
+            timing = {
+                "asr_ms": round((asr_done - start) * 1000),
+                "endpoint_ms": round((committed_at - speech_end) * 1000),
+                "smart_turn_ms": smart_ms,
+                "speech_end_to_asr_ms": round((asr_done - speech_end) * 1000),
+                "speech_end_source": "server_vad_estimate",
+            }
+            await self.emit("input_audio_buffer.committed", item_id=item)
+            announced = True
+            await self.emit("conversation.item.input_audio_transcription.completed", item_id=item, transcript=text,
+                            cascade_timing=timing)
             await self.metric("asr", start, item_id=item)
             # Keep rejected speech out of the main conversation history.
             yes = bool(text)
@@ -289,28 +313,30 @@ class Session:
                     yes = C["response_judge"]["error_policy"] == "respond"
                 await self.metric("response_judge", start, decision="YES" if yes else "NO", item_id=item)
             if generation != self.generation:
+                await self.emit("response.listen", item_id=item, reason="superseded")
                 return
             if self.busy() and self.settings["mode"] == "disabled":
                 yes = False
             if yes and self.busy():
                 await self.cancel_reply("interruption_semantic")
-            await self.emit("input_audio_buffer.committed", item_id=item)
-            await self.emit("conversation.item.input_audio_transcription.completed", item_id=item, transcript=text)
             if not yes:
                 await self.emit("response.listen", item_id=item)
                 return
             self.history.append({"role": "user", "content": text})
             self.tool_round = 0
-            self.start_reply()
+            self.start_reply(item)
         except asyncio.CancelledError:
+            if announced:
+                await self.emit("response.listen", item_id=item, reason="superseded")
             raise
         except Exception as e:
             await self.emit("error", error={"message": "ASR: " + str(e), "code": "asr_failed"})
-            await self.emit("input_audio_buffer.committed", item_id=item)
+            if not announced:
+                await self.emit("input_audio_buffer.committed", item_id=item)
             await self.emit("response.listen", item_id=item)
 
-    def start_reply(self):
-        self.task = asyncio.create_task(self.reply())
+    def start_reply(self, input_item_id=None):
+        self.task = asyncio.create_task(self.reply(input_item_id))
 
     async def synthesize(self, queue, rid):
         index = 0
@@ -364,10 +390,11 @@ class Session:
                                  content_type, total, total/48)
             await self.metric("tts_segment", start, response_id=rid)
 
-    async def reply(self):
+    async def reply(self, input_item_id=None):
         rid = self.rid = uid("resp")
         self.audio_pending_ms = self.played_ms = 0
-        await self.emit("response.created", response={"id": rid, "status": "in_progress"})
+        await self.emit("response.created", response={"id": rid, "status": "in_progress"},
+                        **({"input_item_id": input_item_id} if input_item_id else {}))
         queue = asyncio.Queue()
         worker = asyncio.create_task(self.synthesize(queue, rid)) if self.settings["audio"] else None
         text = segment = ""
