@@ -13,6 +13,7 @@ import time
 import uuid
 import wave
 from contextlib import suppress, nullcontext
+from urllib.parse import urlsplit
 
 import httpx
 import yaml
@@ -33,6 +34,7 @@ TTS = os.getenv("PIPECAT_TTS_URL", "http://tts:8096/v1").rstrip("/")
 TTS_WS = TTS.replace("https://", "wss://", 1).replace("http://", "ws://", 1) + "/audio/speech/stream"
 KEY = os.getenv("PIPECAT_ROUTER_API_KEY", "")
 HEADERS = {"Authorization": "Bearer " + KEY} if KEY else {}
+LLM_ALLOWED_BASE_URLS = os.getenv("PIPECAT_LLM_ALLOWED_BASE_URLS", "")
 LOG = logging.getLogger("uvicorn.error")
 TTS_DEBUG = os.getenv("PIPECAT_TTS_DEBUG", "0") == "1"
 TTS_DEBUG_DIR = os.getenv("PIPECAT_TTS_DEBUG_DIR", "")
@@ -50,6 +52,47 @@ def wav(pcm):
         w.setframerate(16000)
         w.writeframes(pcm)
     return b.getvalue()
+
+def normalize_llm_url(value):
+    if not isinstance(value, str) or len(value) > 2048:
+        raise ValueError("Invalid LLM Base URL")
+    value = value.strip().rstrip("/")
+    if not value or any(ch.isspace() or ord(ch) < 32 for ch in value) or "\\" in value:
+        raise ValueError("Invalid LLM Base URL")
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        raise ValueError("Invalid LLM Base URL") from None
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname or
+            parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment or
+            "%" in parsed.netloc or "%" in parsed.path or "//" in parsed.path or
+            any(part in (".", "..") for part in parsed.path.split("/")) or
+            parsed.path.endswith("/chat/completions")):
+        raise ValueError("Use an HTTP(S) API Base URL without credentials, query, fragment or /chat/completions")
+    return value
+
+
+def resolve_llm_connection(extra):
+    raw_url = extra.get("cascade_llm_base_url", "")
+    raw_key = extra.get("cascade_llm_api_key", "")
+    if not isinstance(raw_url, str) or not isinstance(raw_key, str):
+        raise ValueError("LLM Base URL and API Key must be strings")
+    if len(raw_key) > 4096 or any(ord(ch) < 32 or ord(ch) > 126 for ch in raw_key):
+        raise ValueError("Invalid LLM API Key")
+    key = raw_key.strip()
+    if not raw_url.strip():
+        return ROUTER, ({"Authorization": "Bearer " + key} if key else dict(HEADERS)), True, key or KEY
+    url = normalize_llm_url(raw_url)
+    allowed = {normalize_llm_url(entry) for entry in LLM_ALLOWED_BASE_URLS.split(",") if entry.strip()}
+    if url != normalize_llm_url(ROUTER) and url not in allowed:
+        raise ValueError("LLM Base URL is not allowed by this Gateway; contact the deployment administrator")
+    model = extra.get("cascade_llm_model")
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("Set the main LLM Model ID when using a custom Base URL")
+    # Never send the deployment's Router credential to a client-selected URL.
+    return url, ({"Authorization": "Bearer " + key} if key else {}), url == normalize_llm_url(ROUTER), key
+
 
 async def check_response(r):
     if r.is_error:
@@ -134,11 +177,16 @@ class Session:
         if self.configured:
             raise ValueError("Reconnect to change cascade settings")
         ex = s.get("extra_body") or {}
+        llm_url, llm_headers, llm_router, llm_key = resolve_llm_connection(ex)
         self.settings = {
             "smart": bool(ex.get("smart_turn_enabled", C["smart_turn"]["enabled"])),
             "judge": bool(ex.get("response_judge_enabled", C["response_judge"]["enabled"])),
             "mode": ex.get("interruption_mode", C["interruption"]["mode"]),
             "model": ex.get("cascade_llm_model") or C["llm"]["model"],
+            "llm_url": llm_url,
+            "llm_headers": llm_headers,
+            "llm_router": llm_router,
+            "llm_key": llm_key,
             "temperature": float(s.get("temperature", C["llm"]["temperature"])),
             "max_tokens": int(s.get("max_response_output_tokens", C["llm"]["max_tokens"])),
             "speaker": ex.get("tts_speaker", C["tts"]["speaker"]),
@@ -447,11 +495,15 @@ class Session:
         try:
             body = {"model": self.settings["model"], "messages": [{"role": "system", "content": self.settings["prompt"]}] + self.history,
                     "temperature": self.settings["temperature"], "top_p": C["llm"]["top_p"],
-                    "max_tokens": self.settings["max_tokens"], "stream": True,
-                    "chat_template_kwargs": {"enable_thinking": C["llm"]["enable_thinking"]}}
+                    "max_tokens": self.settings["max_tokens"], "stream": True}
+            if self.settings["llm_router"]:
+                body["chat_template_kwargs"] = {"enable_thinking": C["llm"]["enable_thinking"]}
             if self.settings["tools"] and self.tool_round < C["tools"]["max_rounds"]:
                 body.update(tools=self.settings["tools"], tool_choice="auto")
-            async with self.h.stream("POST", ROUTER + "/chat/completions", headers=HEADERS, json=body) as r:
+            async with self.h.stream("POST", self.settings["llm_url"] + "/chat/completions",
+                                     headers=self.settings["llm_headers"], json=body, follow_redirects=False) as r:
+                if r.is_error and not self.settings["llm_router"]:
+                    raise RuntimeError(f"External LLM HTTP {r.status_code}")
                 await check_response(r)
                 async for line in r.aiter_lines():
                     if not line.startswith("data:"):
@@ -501,8 +553,12 @@ class Session:
             raise
         except Exception as e:
             status = "failed"
-            LOG.warning("Generation failed for %s: %s", rid, e)
-            await self.emit("error", error={"message": "Generation: " + str(e), "code": "generation_failed"})
+            detail = str(e)
+            for secret in (self.settings.get("llm_key"), KEY):
+                if secret:
+                    detail = detail.replace(secret, "[redacted]")
+            LOG.warning("Generation failed for %s: %s", rid, detail)
+            await self.emit("error", error={"message": "Generation: " + detail, "code": "generation_failed"})
         finally:
             if worker:
                 if not worker.done():
