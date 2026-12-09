@@ -1,0 +1,14 @@
+# Reuse the official release CUDA runtime; do not rebuild native extensions.
+ARG BASE_IMAGE=vllm/vllm-omni:v0.34.0
+FROM ${BASE_IMAGE}
+ARG SOURCE_REVISION=081d2b5916f0170749e0ece6fa6e114de9b1e582
+LABEL org.opencontainers.image.revision=${SOURCE_REVISION}
+# The pinned upstream revision uses the same CUDA runtime lock as v0.34.0.
+# Only the changed Python dependency is installed, without dependency upgrades.
+RUN python -m pip install --no-cache-dir --only-binary=:all: --no-deps "diffusers==0.42.1"
+COPY vllm_omni/ /tmp/incremental/vllm_omni/
+RUN python -c 'import importlib.util, shutil; from pathlib import Path; src=Path("/tmp/incremental/vllm_omni"); dst=Path(importlib.util.find_spec("vllm_omni").origin).parent; shutil.copytree(src,dst,dirs_exist_ok=True)' \
+    && python -m compileall -q /tmp/incremental/vllm_omni \
+    && rm -rf /tmp/incremental
+RUN python -c 'import vllm; from vllm_omni.entrypoints.openai.protocol.audio import StreamingSpeechSessionConfig as C; from vllm_omni.entrypoints.openai.serving_speech_stream import __file__ as p; from vllm_omni.entrypoints.openai.tts_adapters.qwen3_tts import __file__ as q; assert vllm.__version__ == "0.34.0", vllm.__version__; assert C(model_input_mode="incremental",text_input_mode="commitment",response_format="pcm",stream_audio=True,language="Chinese").model_input_mode == "incremental"; assert "_run_incremental_utterance" in open(p).read(); assert "supports_incremental_input = True" in open(q).read()'
+ENTRYPOINT []
