@@ -132,6 +132,8 @@ class Session:
         self.speech = False
         self.last_speech_at = None
         self.smart_ms = 0
+        self.smart_count = 0
+        self.smart_probability = None
         self.configured = False
         self.history = []
         self.pending_tools = {}
@@ -224,11 +226,14 @@ class Session:
             self.active = True
             self.last_speech_at = frame_at
             self.smart_ms = 0
+            self.smart_count = 0
+            self.smart_probability = None
             self.frames = list(self.pre)
             self.pre.clear()
             self.smart.clear()
-            for f in self.frames:
-                self.smart.append_audio(f, True)
+            if self.settings["smart"]:
+                for f in self.frames:
+                    self.smart.append_audio(f, True)
             self.speech = True
             self.generation += 1
             await self.emit("input_audio_buffer.speech_started")
@@ -238,30 +243,42 @@ class Session:
         self.frames.append(chunk)
         if speech:
             self.last_speech_at = frame_at
-        end = self.smart.append_audio(chunk, speech)
+        # Keep the speech latch through STOPPING. Only QUIET closes a VAD
+        # speech interval; otherwise SPEAKING -> STOPPING -> QUIET skips inference.
+        end = self.smart.append_audio(chunk, speech) if self.settings["smart"] else None
         if len(self.frames) * 0.032 >= C["gateway"]["max_turn_seconds"]:
-            await self.commit()
-        elif end == EndOfTurnState.COMPLETE:
-            await self.commit()
+            await self.commit("max_duration")
         elif state == VADState.QUIET and self.speech:
-            start = time.monotonic()
+            self.speech = False
             if self.settings["smart"]:
+                start = time.monotonic()
                 result, metric = await self.smart.analyze_end_of_turn()
                 self.smart_ms += elapsed(start)
+                self.smart_count += 1
+                self.smart_probability = getattr(metric, "probability", None)
+                if self.smart_probability is not None:
+                    self.smart_probability = float(self.smart_probability)
                 await self.metric("smart_turn", start, complete=result == EndOfTurnState.COMPLETE,
-                                  probability=getattr(metric, "probability", None))
+                                  probability=self.smart_probability, inference_count=self.smart_count)
                 if result == EndOfTurnState.COMPLETE:
-                    await self.commit()
+                    await self.commit("smart_turn")
+                elif end == EndOfTurnState.COMPLETE:
+                    await self.commit("silence_timeout")
             else:
-                await self.commit()
-        self.speech = speech if self.active else False
+                await self.commit("vad")
+        elif end == EndOfTurnState.COMPLETE:
+            await self.commit("silence_timeout")
+        elif speech:
+            self.speech = True
 
-    async def commit(self):
+    async def commit(self, reason):
         if not self.active:
             return
         committed_at = time.monotonic()
         speech_end = self.last_speech_at or committed_at
         smart_ms = self.smart_ms
+        smart_count = self.smart_count
+        smart_probability = self.smart_probability
         pcm = b"".join(self.frames)
         self.frames = []
         self.active = self.speech = False
@@ -270,9 +287,11 @@ class Session:
         generation = self.generation
         if self.analysis and not self.analysis.done():
             self.analysis.cancel()
-        self.analysis = asyncio.create_task(self.transcribe(pcm, generation, committed_at, speech_end, smart_ms))
+        self.analysis = asyncio.create_task(self.transcribe(pcm, generation, committed_at, speech_end, smart_ms,
+                                                             reason, smart_count, smart_probability))
 
-    async def transcribe(self, pcm, generation, committed_at, speech_end, smart_ms):
+    async def transcribe(self, pcm, generation, committed_at, speech_end, smart_ms,
+                         reason, smart_count, smart_probability):
         item = uid("item")
         announced = False
         start = time.monotonic()
@@ -289,6 +308,9 @@ class Session:
                 "asr_ms": round((asr_done - start) * 1000),
                 "endpoint_ms": round((committed_at - speech_end) * 1000),
                 "smart_turn_ms": smart_ms,
+                "endpoint_reason": reason,
+                "smart_turn_count": smart_count,
+                "smart_turn_probability": smart_probability,
                 "speech_end_to_asr_ms": round((asr_done - speech_end) * 1000),
                 "speech_end_source": "server_vad_estimate",
             }
