@@ -339,9 +339,12 @@ class Session:
 
     async def synthesize(self, queue, rid):
         # Open one native model-input stream per response, not per sentence.
-        first_text = await queue.get()
-        if first_text is None:
-            return
+        first_text = ""
+        while not first_text.strip():
+            part = await queue.get()
+            if part is None:
+                return
+            first_text += part
         start = time.monotonic()
         config = {
             "type": "session.config", "model": C["tts"]["model"],
@@ -369,8 +372,8 @@ class Session:
                         LOG.info("TTS %s input=%r", rid, text)
                     await ws.send(json.dumps({"type": "input.text", "text": text}, ensure_ascii=False))
                     text = await queue.get()
-                await ws.send(json.dumps({"type": "input.done"}))
                 eof.set()
+                await ws.send(json.dumps({"type": "input.done"}))
 
             async def receive(audio):
                 started = False
