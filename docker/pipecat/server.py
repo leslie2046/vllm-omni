@@ -203,6 +203,59 @@ def redact_debug(value, secrets):
     return result
 
 
+def judge_config(extra):
+    raw = extra.get("cascade_judge_config", {})
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid Judge configuration")
+    default = C["response_judge"]
+    model = raw.get("model") or default["model"]
+    prompt = raw.get("prompt") or default["system_prompt"]
+    context = raw.get("context", "active")
+    policy = raw.get("error_policy") or default["error_policy"]
+    timeout = raw.get("timeout_ms", default["timeout_ms"])
+    temperature = raw.get("temperature", 0)
+    top_p = raw.get("top_p", 1)
+    tokens = raw.get("max_tokens", 1)
+    thinking = raw.get("enable_thinking", False)
+    if not isinstance(model, str) or len(model) > 256 or not isinstance(prompt, str) or len(prompt) > 12000:
+        raise ValueError("Invalid Judge model or prompt")
+    if context not in ("none", "last", "active") or policy not in ("listen", "respond"):
+        raise ValueError("Invalid Judge context or error policy")
+    for value, low, high, integer in ((timeout, 100, 30000, True), (temperature, 0, 2, False),
+                                      (top_p, 0, 1, False), (tokens, 1, 32, True)):
+        if type(value) not in (int, float) or not low <= value <= high or (integer and type(value) is not int):
+            raise ValueError("Invalid Judge sampling or timeout")
+    if type(thinking) is not bool:
+        raise ValueError("Invalid Judge thinking setting")
+    url, headers, local, key = resolve_llm_connection({
+        "cascade_llm_base_url": raw.get("base_url", ""),
+        "cascade_llm_api_key": raw.get("api_key", ""),
+        "cascade_llm_model": model,
+    })
+    params = {"temperature": temperature, "top_p": top_p, "max_tokens": tokens}
+    if local:
+        params["chat_template_kwargs"] = {"enable_thinking": thinking}
+    elif thinking:
+        raise ValueError("Judge thinking extension is only supported for the local Router")
+    return dict(model=model, prompt=prompt, context=context, error_policy=policy,
+                timeout_ms=timeout, url=url, headers=headers, key=key, params=params)
+
+
+def judge_context(history, turn, visible, mode):
+    if mode == "none":
+        return []
+    if mode == "active" and turn and visible:
+        return [turn[0], {"role": "assistant", "content": visible}]
+    # Completed turns may include tool messages; find the final natural-language pair.
+    assistant = next((i for i in range(len(history)-1, -1, -1)
+                      if history[i].get("role") == "assistant" and not history[i].get("tool_calls")), None)
+    if assistant is None:
+        return []
+    user = next((history[i] for i in range(assistant-1, -1, -1)
+                 if history[i].get("role") == "user"), None)
+    return [user, history[assistant]] if user else []
+
+
 def judge_messages(prompt, history, text):
     return [{"role": "system", "content": prompt},
             {"role": "user", "content": json.dumps({"last_context": history[-2:], "transcript": text}, ensure_ascii=False)}]
@@ -288,6 +341,7 @@ class Session:
         self.settings = {
             "smart": bool(ex.get("smart_turn_enabled", C["smart_turn"]["enabled"])),
             "judge": bool(ex.get("response_judge_enabled", C["response_judge"]["enabled"])),
+            "judge_config": judge_config(ex),
             "mode": ex.get("interruption_mode", C["interruption"]["mode"]),
             "model": ex.get("cascade_llm_model") or C["llm"]["model"],
             "llm_url": llm_url,
@@ -316,7 +370,7 @@ class Session:
     def debug_llm(self, event, **data):
         if LLM_DEBUG:
             LOG.info("LLM_DEBUG %s %s %s", self.sid, event,
-                     redact_debug(data, (self.settings.get("llm_key"), KEY)))
+                     redact_debug(data, (self.settings.get("llm_key"), self.settings.get("judge_config", {}).get("key"), KEY)))
 
     def begin_turn(self, text):
         if self.turn:
@@ -491,15 +545,16 @@ class Session:
             if yes and self.settings["judge"]:
                 start = time.monotonic()
                 try:
-                    j = await self.h.post(ROUTER + "/chat/completions", headers=HEADERS,
-                        timeout=C["response_judge"]["timeout_ms"]/1000,
-                        json={"model": C["response_judge"]["model"],
-                              "messages": judge_messages(C["response_judge"]["system_prompt"], self.history + ([self.turn[0], {"role": "assistant", "content": self.turn_visible}] if self.turn and self.turn_visible else []), text),
-                              "temperature": 0, "top_p": 1, "max_tokens": 1, "chat_template_kwargs": {"enable_thinking": False}})
+                    cfg = self.settings["judge_config"]
+                    context = judge_context(self.history, self.turn, self.turn_visible, cfg["context"])
+                    j = await self.h.post(cfg["url"] + "/chat/completions", headers=cfg["headers"],
+                        timeout=cfg["timeout_ms"]/1000,
+                        json={"model": cfg["model"], "messages": judge_messages(cfg["prompt"], context, text),
+                              **cfg["params"]})
                     j.raise_for_status()
                     yes = judge_label(j.json()["choices"][0]["message"]["content"]) == "YES"
                 except Exception:
-                    yes = C["response_judge"]["error_policy"] == "respond"
+                    yes = self.settings["judge_config"]["error_policy"] == "respond"
                 await self.metric("response_judge", start, decision="YES" if yes else "NO", item_id=item)
             if generation != self.generation:
                 await self.emit("response.listen", item_id=item, reason="superseded")
