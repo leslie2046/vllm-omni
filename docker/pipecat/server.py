@@ -1,0 +1,477 @@
+"""OmniDuplex JSON WebSocket adapter using Pipecat's actual VAD and Smart Turn analyzers.
+No ASR/LLM/TTS weights are loaded in this process. Per-session tasks are cancellable.
+"""
+import asyncio
+import base64
+import collections
+import io
+import json
+import os
+import re
+import time
+import uuid
+import wave
+from contextlib import suppress
+
+import httpx
+import yaml
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.audio.vad.vad_analyzer import VADParams, VADState
+from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
+from pipecat.audio.turn.smart_turn.base_smart_turn import SmartTurnParams
+from pipecat.audio.turn.base_turn_analyzer import EndOfTurnState
+
+with open(os.getenv("PIPECAT_CONFIG", "/config/pipecat.yaml")) as f:
+    C = yaml.safe_load(f)
+ROUTER = os.getenv("PIPECAT_ROUTER_URL", "http://host.docker.internal:8099/v1").rstrip("/")
+ASR = os.getenv("PIPECAT_ASR_URL", "http://asr:8095/v1").rstrip("/")
+TTS = os.getenv("PIPECAT_TTS_URL", "http://tts:8096/v1").rstrip("/")
+KEY = os.getenv("PIPECAT_ROUTER_API_KEY", "")
+HEADERS = {"Authorization": "Bearer " + KEY} if KEY else {}
+app = FastAPI()
+slots = asyncio.Semaphore(C["gateway"]["max_sessions"])
+
+def uid(prefix):
+    return prefix + "_" + uuid.uuid4().hex
+
+def wav(pcm):
+    b = io.BytesIO()
+    with wave.open(b, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(pcm)
+    return b.getvalue()
+
+def elapsed(start):
+    return round((time.monotonic() - start) * 1000)
+
+def judge_messages(prompt, history, text):
+    return [{"role": "system", "content": prompt},
+            {"role": "user", "content": json.dumps({"last_context": history[-2:], "transcript": text}, ensure_ascii=False)}]
+
+def judge_label(value):
+    return value.strip().upper().rstrip(".。!！") if isinstance(value, str) else ""
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+@app.get("/ready")
+async def ready():
+    async with httpx.AsyncClient(timeout=10) as h:
+        results = {}
+        for name, url, headers, models in [
+            ("asr", ASR, {}, [C["asr"]["model"]]),
+            ("tts", TTS, {}, [C["tts"]["model"]]),
+            ("router", ROUTER, HEADERS, [C["llm"]["model"], C["response_judge"]["model"]]),
+        ]:
+            try:
+                r = await h.get(url + "/models", headers=headers)
+                r.raise_for_status()
+                available = {m["id"] for m in r.json()["data"]}
+                results[name] = {"ok": all(m in available for m in models), "missing": [m for m in models if m not in available]}
+            except Exception as e:
+                results[name] = {"ok": False, "error": type(e).__name__}
+        return JSONResponse(results, status_code=200 if all(v["ok"] for v in results.values()) else 503)
+
+class Session:
+    def __init__(self, ws):
+        self.ws = ws
+        self.lock = asyncio.Lock()
+        self.h = httpx.AsyncClient(timeout=httpx.Timeout(120, connect=10))
+        self.vad = SileroVADAnalyzer(sample_rate=16000, params=VADParams(**C["vad"]))
+        self.vad.set_sample_rate(16000)
+        self.smart = LocalSmartTurnAnalyzerV3(sample_rate=16000, cpu_count=C["smart_turn"]["cpu_count"],
+            params=SmartTurnParams(stop_secs=C["smart_turn"]["stop_secs"]))
+        self.smart.set_sample_rate(16000)
+        self.smart.update_vad_start_secs(C["vad"]["start_secs"])
+        self.pre = collections.deque(maxlen=16)
+        self.frames = []
+        self.residue = b""
+        self.active = False
+        self.speech = False
+        self.configured = False
+        self.history = []
+        self.pending_tools = {}
+        self.tool_round = 0
+        self.task = None
+        self.analysis = None
+        self.generation = 0
+        self.rid = None
+        self.audio_pending_ms = 0
+        self.played_ms = 0
+        self.tool_timer = None
+        self.settings = {}
+        self.sid = uid("session")
+
+    async def emit(self, typ, **data):
+        async with self.lock:
+            await self.ws.send_json({"type": typ, **data})
+
+    async def metric(self, name, start, **data):
+        await self.emit("cascade.metric", stage=name, elapsed_ms=elapsed(start), **data)
+
+    async def configure(self, s):
+        if self.configured:
+            raise ValueError("Reconnect to change cascade settings")
+        ex = s.get("extra_body") or {}
+        self.settings = {
+            "smart": bool(ex.get("smart_turn_enabled", C["smart_turn"]["enabled"])),
+            "judge": bool(ex.get("response_judge_enabled", C["response_judge"]["enabled"])),
+            "mode": ex.get("interruption_mode", C["interruption"]["mode"]),
+            "model": ex.get("cascade_llm_model") or C["llm"]["model"],
+            "temperature": float(s.get("temperature", C["llm"]["temperature"])),
+            "max_tokens": int(s.get("max_response_output_tokens", C["llm"]["max_tokens"])),
+            "speaker": ex.get("tts_speaker", C["tts"]["speaker"]),
+            "language": ex.get("tts_language", C["tts"]["language"]),
+            "instruct": ex.get("tts_instruct", ""),
+            "audio": "audio" in s.get("modalities", ["audio", "text"]),
+            "tools": [{"type": "function", "function": {k: t[k] for k in ("name", "description", "parameters") if k in t}}
+                      for t in s.get("tools", []) if t.get("type") == "function" and t.get("name")],
+            "prompt": s.get("instructions") or "你是一个自然、简洁的中文语音助手。",
+        }
+        if self.settings["mode"] not in ("instant", "semantic", "disabled"):
+            raise ValueError("Invalid interruption mode")
+        if not 0 <= self.settings["temperature"] <= 2 or not 1 <= self.settings["max_tokens"] <= 4096:
+            raise ValueError("Invalid LLM sampling settings")
+        self.configured = True
+        public = {"id": self.sid, "model": "pipecat-cascade", "output_modalities": ["text", "audio"] if self.settings["audio"] else ["text"],
+                  "capabilities": {"supports_text_only_output": True, "supports_barge_in": True}}
+        await self.emit("session.created", session=public)
+        await self.emit("session.updated", session=public)
+
+    def busy(self):
+        return bool((self.task and not self.task.done()) or self.pending_tools or self.audio_pending_ms > self.played_ms + 40)
+
+    async def cancel_reply(self, reason):
+        old = self.rid
+        if self.task and not self.task.done():
+            self.task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.task
+        if self.tool_timer:
+            self.tool_timer.cancel()
+            self.tool_timer = None
+        # Remove an unfinished tool-call transaction from LLM history.
+        if self.pending_tools:
+            cut = next((i for i in range(len(self.history)-1, -1, -1) if self.history[i].get("tool_calls")), len(self.history))
+            self.history = self.history[:cut]
+        self.pending_tools.clear()
+        self.audio_pending_ms = self.played_ms = 0
+        self.rid = None
+        if old:
+            await self.emit("response.done", response={"id": old, "status": "cancelled", "status_details": {"reason": reason}})
+            await self.emit("output_audio_buffer.cleared", response_id=old)
+
+    async def append(self, pcm):
+        if not self.configured:
+            return
+        self.residue += pcm
+        while len(self.residue) >= 1024:
+            chunk, self.residue = self.residue[:1024], self.residue[1024:]
+            await self.frame(chunk)
+
+    async def frame(self, chunk):
+        state = await self.vad.analyze_audio(chunk)
+        speech = state in (VADState.SPEAKING, VADState.STARTING)
+        if not self.active:
+            self.pre.append(chunk)
+            if state != VADState.SPEAKING:
+                return
+            self.active = True
+            self.frames = list(self.pre)
+            self.pre.clear()
+            self.smart.clear()
+            for f in self.frames:
+                self.smart.append_audio(f, True)
+            self.speech = True
+            self.generation += 1
+            await self.emit("input_audio_buffer.speech_started")
+            if self.settings["mode"] == "instant" and self.busy():
+                await self.cancel_reply("interruption_instant")
+            return
+        self.frames.append(chunk)
+        end = self.smart.append_audio(chunk, speech)
+        if len(self.frames) * 0.032 >= C["gateway"]["max_turn_seconds"]:
+            await self.commit()
+        elif end == EndOfTurnState.COMPLETE:
+            await self.commit()
+        elif state == VADState.QUIET and self.speech:
+            start = time.monotonic()
+            if self.settings["smart"]:
+                result, metric = await self.smart.analyze_end_of_turn()
+                await self.metric("smart_turn", start, complete=result == EndOfTurnState.COMPLETE,
+                                  probability=getattr(metric, "probability", None))
+                if result == EndOfTurnState.COMPLETE:
+                    await self.commit()
+            else:
+                await self.commit()
+        self.speech = speech if self.active else False
+
+    async def commit(self):
+        if not self.active:
+            return
+        pcm = b"".join(self.frames)
+        self.frames = []
+        self.active = self.speech = False
+        self.smart.clear()
+        self.pre.clear()
+        generation = self.generation
+        if self.analysis and not self.analysis.done():
+            self.analysis.cancel()
+        self.analysis = asyncio.create_task(self.transcribe(pcm, generation))
+
+    async def transcribe(self, pcm, generation):
+        item = uid("item")
+        start = time.monotonic()
+        try:
+            r = await self.h.post(ASR + "/audio/transcriptions",
+                files={"file": ("turn.wav", wav(pcm), "audio/wav")},
+                data={"model": C["asr"]["model"], "response_format": "json"})
+            r.raise_for_status()
+            text = r.json()["text"].strip()
+            if generation != self.generation:
+                return
+            await self.metric("asr", start, item_id=item)
+            # Keep rejected speech out of the main conversation history.
+            yes = bool(text)
+            if yes and self.settings["judge"]:
+                start = time.monotonic()
+                try:
+                    j = await self.h.post(ROUTER + "/chat/completions", headers=HEADERS,
+                        timeout=C["response_judge"]["timeout_ms"]/1000,
+                        json={"model": C["response_judge"]["model"],
+                              "messages": judge_messages(C["response_judge"]["system_prompt"], self.history, text),
+                              "temperature": 0, "max_tokens": 4, "chat_template_kwargs": {"enable_thinking": False}})
+                    j.raise_for_status()
+                    yes = judge_label(j.json()["choices"][0]["message"]["content"]) == "YES"
+                except Exception:
+                    yes = C["response_judge"]["error_policy"] == "respond"
+                await self.metric("response_judge", start, decision="YES" if yes else "NO", item_id=item)
+            if generation != self.generation:
+                return
+            if self.busy() and self.settings["mode"] == "disabled":
+                yes = False
+            if yes and self.busy():
+                await self.cancel_reply("interruption_semantic")
+            await self.emit("input_audio_buffer.committed", item_id=item)
+            await self.emit("conversation.item.input_audio_transcription.completed", item_id=item, transcript=text)
+            if not yes:
+                await self.emit("response.listen", item_id=item)
+                return
+            self.history.append({"role": "user", "content": text})
+            self.tool_round = 0
+            self.start_reply()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            await self.emit("error", error={"message": "ASR: " + str(e), "code": "asr_failed"})
+            await self.emit("input_audio_buffer.committed", item_id=item)
+            await self.emit("response.listen", item_id=item)
+
+    def start_reply(self):
+        self.task = asyncio.create_task(self.reply())
+
+    async def synthesize(self, queue, rid):
+        while (text := await queue.get()) is not None:
+            start = time.monotonic()
+            body = {"model": C["tts"]["model"], "input": text, "voice": self.settings["speaker"],
+                    "language": self.settings["language"], "instructions": self.settings["instruct"],
+                    "stream": True, "stream_format": "audio", "response_format": "pcm"}
+            first = True
+            tail = b""
+            async with self.h.stream("POST", TTS + "/audio/speech", json=body) as r:
+                r.raise_for_status()
+                async for chunk in r.aiter_bytes():
+                    chunk = tail + chunk
+                    tail = chunk[len(chunk)//2*2:]
+                    chunk = chunk[:len(chunk)//2*2]
+                    if not chunk:
+                        continue
+                    if first:
+                        await self.metric("tts_first_audio", start, response_id=rid)
+                        first = False
+                    self.audio_pending_ms += len(chunk)/48
+                    await self.emit("response.output_audio.delta", response_id=rid, item_id=rid, sample_rate_hz=24000,
+                                    delta=base64.b64encode(chunk).decode())
+            await self.metric("tts_segment", start, response_id=rid)
+
+    async def reply(self):
+        rid = self.rid = uid("resp")
+        self.audio_pending_ms = self.played_ms = 0
+        await self.emit("response.created", response={"id": rid, "status": "in_progress"})
+        queue = asyncio.Queue()
+        worker = asyncio.create_task(self.synthesize(queue, rid)) if self.settings["audio"] else None
+        text = segment = ""
+        calls = {}
+        started = time.monotonic()
+        status = "completed"
+        try:
+            body = {"model": self.settings["model"], "messages": [{"role": "system", "content": self.settings["prompt"]}] + self.history,
+                    "temperature": self.settings["temperature"], "top_p": C["llm"]["top_p"],
+                    "max_tokens": self.settings["max_tokens"], "stream": True,
+                    "chat_template_kwargs": {"enable_thinking": C["llm"]["enable_thinking"]}}
+            if self.settings["tools"] and self.tool_round < C["tools"]["max_rounds"]:
+                body.update(tools=self.settings["tools"], tool_choice="auto")
+            async with self.h.stream("POST", ROUTER + "/chat/completions", headers=HEADERS, json=body) as r:
+                r.raise_for_status()
+                async for line in r.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    choices = json.loads(data).get("choices", [])
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    part = delta.get("content") or ""
+                    if part:
+                        if not text:
+                            await self.metric("llm_ttft", started, response_id=rid)
+                        text += part
+                        await self.emit("response.output_text.delta", response_id=rid, delta=part)
+                        if worker:
+                            segment += part
+                            if re.search(r"[。！？!?；;\n]", segment) or len(segment) >= 80:
+                                await queue.put(segment)
+                                segment = ""
+                    for tc in delta.get("tool_calls") or []:
+                        i = tc["index"]
+                        call = calls.setdefault(i, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                        if tc.get("id"):
+                            call["id"] = tc["id"]
+                        for k in ("name", "arguments"):
+                            call["function"][k] += (tc.get("function") or {}).get(k) or ""
+            if worker:
+                if segment.strip():
+                    await queue.put(segment)
+                await queue.put(None)
+                await worker
+            if calls:
+                ordered = [calls[i] for i in sorted(calls)]
+                allowed = {t["function"]["name"] for t in self.settings["tools"]}
+                if any(not c["id"] or c["function"]["name"] not in allowed for c in ordered):
+                    raise ValueError("Invalid or unregistered tool call")
+                self.history.append({"role": "assistant", "content": text or None, "tool_calls": ordered})
+                self.pending_tools = {c["id"]: None for c in ordered}
+                for c in ordered:
+                    await self.emit("response.output_item.done", response_id=rid,
+                                    item={"type": "function_call", "call_id": c["id"], **c["function"]})
+                self.tool_timer = asyncio.create_task(self.expire_tools(rid))
+            else:
+                self.history.append({"role": "assistant", "content": text})
+            await self.metric("llm_total_with_tts", started, response_id=rid)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            status = "failed"
+            await self.emit("error", error={"message": "Generation: " + str(e), "code": "generation_failed"})
+        finally:
+            if worker and not worker.done():
+                worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker
+        await self.emit("response.done", response={"id": rid, "status": status})
+
+    async def expire_tools(self, rid):
+        await asyncio.sleep(C["tools"]["timeout_secs"])
+        if self.rid == rid and self.pending_tools:
+            for call_id in list(self.pending_tools):
+                if self.pending_tools[call_id] is None:
+                    self.pending_tools[call_id] = json.dumps({"ok": False, "error": "tool timeout"})
+                    await self.emit("duplex.function_call.settled", event={"call_id": call_id, "state": "timed_out"})
+
+    async def item(self, item):
+        if item.get("type") == "function_call_output":
+            cid = item.get("call_id")
+            if cid not in self.pending_tools or self.pending_tools[cid] is not None:
+                raise ValueError("Unknown or already settled tool call")
+            self.pending_tools[cid] = str(item.get("output", ""))[:65536]
+            await self.emit("conversation.item.added", item=item)
+        elif item.get("role") == "user":
+            if self.busy() or self.active:
+                raise ValueError("Wait for the active turn")
+            text = "".join(p.get("text", "") for p in item.get("content", []) if p.get("type") == "input_text")
+            if text.strip():
+                self.history.append({"role": "user", "content": text})
+                self.tool_round = 0
+
+    async def handle(self, e):
+        t = e.get("type")
+        if t == "session.update":
+            await self.configure(e["session"])
+        elif not self.configured:
+            raise ValueError("Send session.update first")
+        elif t == "input_audio_buffer.append":
+            pcm = base64.b64decode(e["audio"], validate=True)
+            if len(pcm) % 2 or len(pcm) > 32000:
+                raise ValueError("Expected <=1 second PCM16 mono")
+            await self.append(pcm)
+        elif t == "conversation.item.create":
+            await self.item(e["item"])
+        elif t == "response.create":
+            if self.task and not self.task.done():
+                raise ValueError("Response already active")
+            if self.pending_tools:
+                if any(v is None for v in self.pending_tools.values()):
+                    raise ValueError("Awaiting tool outputs")
+                if self.tool_timer:
+                    self.tool_timer.cancel()
+                for cid, result in self.pending_tools.items():
+                    self.history.append({"role": "tool", "tool_call_id": cid, "content": result})
+                self.pending_tools.clear()
+                self.tool_round += 1
+            elif not self.history or self.history[-1]["role"] != "user":
+                raise ValueError("No pending user item")
+            self.start_reply()
+        elif t == "playback.ack":
+            if e.get("response_id") == self.rid:
+                self.played_ms = max(self.played_ms, min(self.audio_pending_ms, float(e.get("played_ms", 0))))
+        elif t in ("response.cancel", "output_audio_buffer.clear"):
+            await self.cancel_reply("manual_stop")
+        elif t == "session.heartbeat":
+            await self.emit("session.heartbeat_ack")
+        elif t == "session.close":
+            await self.emit("session.closed")
+            return False
+        else:
+            raise ValueError("Unsupported event: " + str(t))
+        return True
+
+    async def close(self):
+        for task in (self.analysis, self.task, self.tool_timer):
+            if task and not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
+        await self.vad.cleanup()
+        await self.smart.cleanup()
+        await self.h.aclose()
+
+@app.websocket("/v1/realtime")
+async def realtime(ws: WebSocket):
+    await ws.accept()
+    if slots.locked():
+        await ws.send_json({"type": "error", "error": {"message": "Cascade session limit reached"}})
+        await ws.close(code=1013)
+        return
+    async with slots:
+        session = None
+        try:
+            session = await asyncio.to_thread(Session, ws)
+            while True:
+                event = await ws.receive_json()
+                try:
+                    if not await session.handle(event):
+                        break
+                except (ValueError, KeyError, TypeError) as e:
+                    await session.emit("error", error={"message": str(e), "event_id": event.get("event_id")})
+        except WebSocketDisconnect:
+            pass
+        finally:
+            if session:
+                await session.close()
