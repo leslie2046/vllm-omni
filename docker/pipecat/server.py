@@ -239,6 +239,7 @@ class Session:
         self.configured = False
         self.history = []
         self.pending_tools = {}
+        self.pending_text = None
         self.tool_round = 0
         self.task = None
         self.analysis = None
@@ -286,7 +287,7 @@ class Session:
             raise ValueError("Invalid interruption mode")
         self.configured = True
         public = {"id": self.sid, "model": "pipecat-cascade", "output_modalities": ["text", "audio"] if self.settings["audio"] else ["text"],
-                  "capabilities": {"supports_text_only_output": True, "supports_barge_in": True}}
+                  "capabilities": {"supports_text_only_output": True, "supports_barge_in": True, "supports_text_input": True}}
         await self.emit("session.created", session=public)
         await self.emit("session.updated", session=public)
 
@@ -666,13 +667,28 @@ class Session:
                 raise ValueError("Unknown or already settled tool call")
             self.pending_tools[cid] = str(item.get("output", ""))[:65536]
             await self.emit("conversation.item.added", item=item)
-        elif item.get("role") == "user":
-            if self.busy() or self.active:
-                raise ValueError("Wait for the active turn")
-            text = "".join(p.get("text", "") for p in item.get("content", []) if p.get("type") == "input_text")
-            if text.strip():
-                self.history.append({"role": "user", "content": text})
-                self.tool_round = 0
+        elif item.get("type") == "message" and item.get("role") == "user":
+            if self.busy() or self.active or (self.analysis and not self.analysis.done()):
+                raise ValueError("Wait for the active voice or response turn")
+            if self.pending_text is not None:
+                raise ValueError("A text item is already awaiting response.create")
+            parts = item.get("content")
+            if not isinstance(parts, list) or not parts or any(
+                    not isinstance(p, dict) or p.get("type") != "input_text" or
+                    not isinstance(p.get("text"), str) for p in parts):
+                raise ValueError("Expected user input_text content")
+            text = "".join(p["text"] for p in parts)
+            if not text.strip() or len(text) > 8192:
+                raise ValueError("Text must contain 1 to 8192 characters")
+            item_id = item.get("id") or uid("item")
+            if not isinstance(item_id, str) or len(item_id) > 128:
+                raise ValueError("Invalid text item ID")
+            self.pending_text = (item_id, text)
+            await self.emit("conversation.item.added", item={
+                "id": item_id, "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": text}]})
+        else:
+            raise ValueError("Unsupported conversation item")
 
     async def handle(self, e):
         t = e.get("type")
@@ -699,13 +715,25 @@ class Session:
                     self.history.append({"role": "tool", "tool_call_id": cid, "content": result})
                 self.pending_tools.clear()
                 self.tool_round += 1
-            elif not self.history or self.history[-1]["role"] != "user":
+            elif self.pending_text is not None:
+                item_id, text = self.pending_text
+                self.pending_text = None
+                if self.busy() or self.active or (self.analysis and not self.analysis.done()):
+                    raise ValueError("Wait for the active voice or response turn")
+                # Explicit user text is already addressed to the assistant: no VAD,
+                # ASR, Smart Turn or Response Judge on this path.
+                self.history.append({"role": "user", "content": text})
+                self.tool_round = 0
+                self.start_reply(item_id)
+                return True
+            else:
                 raise ValueError("No pending user item")
             self.start_reply()
         elif t == "playback.ack":
             if e.get("response_id") == self.rid:
                 self.played_ms = max(self.played_ms, min(self.audio_pending_ms, float(e.get("played_ms", 0))))
         elif t in ("response.cancel", "output_audio_buffer.clear"):
+            self.pending_text = None
             await self.cancel_reply("manual_stop")
         elif t == "session.heartbeat":
             await self.emit("session.heartbeat_ack")
