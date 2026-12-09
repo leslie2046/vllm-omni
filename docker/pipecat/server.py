@@ -192,25 +192,6 @@ async def check_response(r):
 def elapsed(start):
     return round((time.monotonic() - start) * 1000)
 
-def direct_tool_answer(calls, results, allowed):
-    """Only one explicitly opted-in successful final-answer tool may bypass LLM."""
-    if len(calls) != 1:
-        return None
-    call = calls[0]
-    if call.get("function", {}).get("name") not in allowed:
-        return None
-    try:
-        result = json.loads(results[call["id"]])
-    except (ValueError, TypeError, KeyError):
-        return None
-    if not isinstance(result, dict) or result.get("ok") is not True or result.get("isError") or result.get("timed_out"):
-        return None
-    answer = result.get("text")
-    if not isinstance(answer, str) or not answer.strip() or len(answer) > 12000:
-        return None
-    return answer
-
-
 def interrupted_history(user, visible_text):
     """Never leave an orphan user or tool transaction in committed history."""
     if not user or not visible_text.strip():
@@ -488,11 +469,7 @@ class Session:
         timeout = ex.get("cascade_tool_timeout_s", C["tools"]["timeout_secs"])
         if type(timeout) not in (int, float) or not 1 <= timeout <= 300:
             raise ValueError("Tool timeout must be between 1 and 300 seconds")
-        direct = ex.get("cascade_direct_answer_tools", [])
-        if not isinstance(direct, list) or len(direct) > 32 or any(not isinstance(x, str) or len(x) > 64 for x in direct):
-            raise ValueError("Invalid direct answer tool list")
         self.settings = {
-            "direct_answer_tools": set(direct),
             "tool_timeout": timeout,
             "smart": bool(ex.get("smart_turn_enabled", C["smart_turn"]["enabled"])),
             "judge": bool(ex.get("response_judge_enabled", C["response_judge"]["enabled"])),
@@ -733,8 +710,8 @@ class Session:
                 await self.emit("input_audio_buffer.committed", item_id=item)
             await self.emit("response.listen", item_id=item)
 
-    def start_reply(self, input_item_id=None, direct_answer=None):
-        self.task = asyncio.create_task(self.reply(input_item_id, direct_answer))
+    def start_reply(self, input_item_id=None):
+        self.task = asyncio.create_task(self.reply(input_item_id))
 
     async def synthesize(self, queue, rid):
         # Open one native model-input stream per response, not per sentence.
@@ -832,7 +809,7 @@ class Session:
                             task.cancel()
                     await asyncio.gather(sender, receiver, return_exceptions=True)
 
-    async def reply(self, input_item_id=None, direct_answer=None):
+    async def reply(self, input_item_id=None):
         self.confirm_playback()
         self.round_complete = False
         self.round_text = ""
@@ -848,69 +825,54 @@ class Session:
         started = time.monotonic()
         status = "completed"
         try:
-            if direct_answer is not None:
-                text = direct_answer
-                finish_reason = "direct_tool_answer"
-                stream_done = True
-                await self.metric("direct_tool_answer", started, response_id=rid)
-                await self.emit("response.output_text.delta", response_id=rid, delta=text)
-                self.turn_visible += text
-                self.round_text += text
-                if not self.settings["audio"]:
-                    self.turn_confirmed += text
-                if worker:
-                    sentences, _ = take_sentences(text, final=True)
-                    for sentence in sentences:
-                        await queue.put(sentence)
-            else:
-                body = {"model": self.settings["model"], "messages": [{"role": "system", "content": self.settings["prompt"]}] + self.history + self.turn,
-                        "stream": True, **self.settings["llm_params"]}
-                if self.settings["tools"] and self.tool_round < C["tools"]["max_rounds"]:
-                    body.update(tools=self.settings["tools"], tool_choice="auto")
-                self.debug_llm("request", response_id=rid, base_url=self.settings["llm_url"], body=body)
-                finish_reason = None
-                stream_done = False
-                async with self.h.stream("POST", self.settings["llm_url"] + "/chat/completions",
-                                         headers=self.settings["llm_headers"], json=body, follow_redirects=False) as r:
-                    if r.is_error and not self.settings["llm_router"]:
-                        raise RuntimeError(f"External LLM HTTP {r.status_code}")
-                    await check_response(r)
-                    async for line in r.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            stream_done = True
-                            break
-                        choices = json.loads(data).get("choices", [])
-                        if not choices:
-                            continue
-                        finish_reason = choices[0].get("finish_reason") or finish_reason
-                        delta = choices[0].get("delta") or {}
-                        part = delta.get("content") or ""
-                        if part:
-                            if not text:
-                                await self.metric("llm_ttft", started, response_id=rid)
-                            text += part
-                            await self.emit("response.output_text.delta", response_id=rid, delta=part)
-                            self.turn_visible += part
-                            self.round_text += part
-                            if not self.settings["audio"]:
-                                self.turn_confirmed += part
-                            if worker:
-                                if worker.done():
-                                    await worker
-                                tts_pending += part
-                                sentences, tts_pending = take_sentences(tts_pending)
-                                for sentence in sentences:
-                                    await queue.put(sentence)
-                        for tc in delta.get("tool_calls") or []:
-                            i = tc["index"]
-                            call = calls.setdefault(i, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
-                            if tc.get("id"):
-                                call["id"] = tc["id"]
-                            for k in ("name", "arguments"):
-                                call["function"][k] += (tc.get("function") or {}).get(k) or ""
+            body = {"model": self.settings["model"], "messages": [{"role": "system", "content": self.settings["prompt"]}] + self.history + self.turn,
+                    "stream": True, **self.settings["llm_params"]}
+            if self.settings["tools"] and self.tool_round < C["tools"]["max_rounds"]:
+                body.update(tools=self.settings["tools"], tool_choice="auto")
+            self.debug_llm("request", response_id=rid, base_url=self.settings["llm_url"], body=body)
+            finish_reason = None
+            stream_done = False
+            async with self.h.stream("POST", self.settings["llm_url"] + "/chat/completions",
+                                     headers=self.settings["llm_headers"], json=body, follow_redirects=False) as r:
+                if r.is_error and not self.settings["llm_router"]:
+                    raise RuntimeError(f"External LLM HTTP {r.status_code}")
+                await check_response(r)
+                async for line in r.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        stream_done = True
+                        break
+                    choices = json.loads(data).get("choices", [])
+                    if not choices:
+                        continue
+                    finish_reason = choices[0].get("finish_reason") or finish_reason
+                    delta = choices[0].get("delta") or {}
+                    part = delta.get("content") or ""
+                    if part:
+                        if not text:
+                            await self.metric("llm_ttft", started, response_id=rid)
+                        text += part
+                        await self.emit("response.output_text.delta", response_id=rid, delta=part)
+                        self.turn_visible += part
+                        self.round_text += part
+                        if not self.settings["audio"]:
+                            self.turn_confirmed += part
+                        if worker:
+                            if worker.done():
+                                await worker
+                            tts_pending += part
+                            sentences, tts_pending = take_sentences(tts_pending)
+                            for sentence in sentences:
+                                await queue.put(sentence)
+                    for tc in delta.get("tool_calls") or []:
+                        i = tc["index"]
+                        call = calls.setdefault(i, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                        if tc.get("id"):
+                            call["id"] = tc["id"]
+                        for k in ("name", "arguments"):
+                            call["function"][k] += (tc.get("function") or {}).get(k) or ""
             if not stream_done and not finish_reason:
                 raise RuntimeError("LLM stream ended without completion")
             if not text.strip() and not calls:
@@ -1011,7 +973,6 @@ class Session:
         elif t == "conversation.item.create":
             await self.item(e["item"])
         elif t == "response.create":
-            direct_answer = None
             if self.task and not self.task.done():
                 raise ValueError("Response already active")
             if self.pending_tools:
@@ -1019,8 +980,6 @@ class Session:
                     raise ValueError("Awaiting tool outputs")
                 if self.tool_timer:
                     self.tool_timer.cancel()
-                calls = self.turn[-1].get("tool_calls", []) if self.turn else []
-                direct_answer = direct_tool_answer(calls, self.pending_tools, self.settings["direct_answer_tools"])
                 for cid, result in self.pending_tools.items():
                     self.turn.append({"role": "tool", "tool_call_id": cid, "content": result})
                 self.confirm_playback()
@@ -1038,7 +997,7 @@ class Session:
                 return True
             else:
                 raise ValueError("No pending user item")
-            self.start_reply(direct_answer=direct_answer)
+            self.start_reply()
         elif t == "playback.ack":
             if e.get("response_id") == self.rid:
                 self.played_ms = max(self.played_ms, min(self.audio_pending_ms, float(e.get("played_ms", 0))))
