@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 tree=ast.parse(Path(__file__).with_name("server.py").read_text())
-names={"context_config","estimate_tokens","history_turns","trim_history","react_messages","react_prompt","parse_react_action","budget_messages"}
+names={"context_config","estimate_tokens","history_turns","trim_history","react_messages","react_prompt","parse_react_action","budget_messages","classify_react_prefix"}
 ns={"json":json,"uid":lambda p:p+"_test"}
 exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names],type_ignores=[]),"server.py","exec"),ns)
 
@@ -30,6 +30,16 @@ class ContextReactTests(unittest.TestCase):
         self.assertTrue(msgs[0]["content"].startswith("Action:"))
         self.assertTrue(msgs[1]["content"].startswith("Observation:"))
         self.assertNotIn("tool_calls",msgs[0])
+    def test_stream_prefix(self):
+        fn=ns["classify_react_prefix"]
+        self.assertEqual(fn("你好"),("final","你好"))
+        self.assertEqual(fn("Hello"),("final","Hello"))
+        self.assertEqual(fn("Act"),(None,""))
+        self.assertEqual(fn("Action: ["),("action","Action: ["))
+        self.assertEqual(fn("Action： ["),("action","Action: ["))
+        self.assertEqual(fn("Final: 你好"),("final","你好"))
+        self.assertEqual(fn("A",final=True),("final","A"))
+        with self.assertRaises(ValueError):fn("Thought: private")
     def test_config(self):
         self.assertEqual(ns["context_config"]({},{}),("fc",32768,20,2048))
         with self.assertRaises(ValueError):ns["context_config"]({"cascade_output_reserve":128},{"max_tokens":1024})
