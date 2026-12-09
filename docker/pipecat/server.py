@@ -36,6 +36,7 @@ KEY = os.getenv("PIPECAT_ROUTER_API_KEY", "")
 HEADERS = {"Authorization": "Bearer " + KEY} if KEY else {}
 LLM_ALLOWED_BASE_URLS = os.getenv("PIPECAT_LLM_ALLOWED_BASE_URLS", "")
 LOG = logging.getLogger("uvicorn.error")
+LLM_DEBUG = os.getenv("PIPECAT_LLM_DEBUG", "0") == "1"
 TTS_DEBUG = os.getenv("PIPECAT_TTS_DEBUG", "0") == "1"
 TTS_DEBUG_DIR = os.getenv("PIPECAT_TTS_DEBUG_DIR", "")
 app = FastAPI()
@@ -187,6 +188,21 @@ async def check_response(r):
 def elapsed(start):
     return round((time.monotonic() - start) * 1000)
 
+def interrupted_history(user, visible_text):
+    """Never leave an orphan user or tool transaction in committed history."""
+    if not user or not visible_text.strip():
+        return []
+    return [user, {"role": "assistant", "content": visible_text.rstrip() + "\n[回复被打断，未完成。]"}]
+
+
+def redact_debug(value, secrets):
+    result = json.dumps(value, ensure_ascii=False)
+    for secret in secrets:
+        if secret:
+            result = result.replace(secret, "[redacted]")
+    return result
+
+
 def judge_messages(prompt, history, text):
     return [{"role": "system", "content": prompt},
             {"role": "user", "content": json.dumps({"last_context": history[-2:], "transcript": text}, ensure_ascii=False)}]
@@ -237,7 +253,13 @@ class Session:
         self.smart_count = 0
         self.smart_probability = None
         self.configured = False
-        self.history = []
+        self.history = []  # committed turns
+        self.turn = []     # current user and tool transaction
+        self.turn_visible = ""
+        self.turn_confirmed = ""
+        self.round_text = ""
+        self.round_complete = False
+        self.turn_final = False
         self.pending_tools = {}
         self.pending_text = None
         self.tool_round = 0
@@ -291,6 +313,46 @@ class Session:
         await self.emit("session.created", session=public)
         await self.emit("session.updated", session=public)
 
+    def debug_llm(self, event, **data):
+        if LLM_DEBUG:
+            LOG.info("LLM_DEBUG %s %s %s", self.sid, event,
+                     redact_debug(data, (self.settings.get("llm_key"), KEY)))
+
+    def begin_turn(self, text):
+        if self.turn:
+            self.confirm_playback()
+            if self.turn:
+                self.settle_turn("cancelled")
+        self.turn = [{"role": "user", "content": text}]
+        self.turn_visible = self.turn_confirmed = self.round_text = ""
+        self.round_complete = self.turn_final = False
+        self.tool_round = 0
+
+    def settle_turn(self, outcome):
+        if not self.turn:
+            return
+        if outcome == "completed":
+            self.history.extend(self.turn)
+        elif outcome == "cancelled":
+            self.history.extend(interrupted_history(self.turn[0], self.turn_confirmed))
+        self.debug_llm("turn_settled", outcome=outcome, history=self.history)
+        self.turn = []
+        self.turn_visible = self.turn_confirmed = self.round_text = ""
+        self.round_complete = self.turn_final = False
+
+    def confirm_playback(self):
+        if not self.turn or not self.round_complete:
+            return
+        if self.settings["audio"] and self.audio_pending_ms > self.played_ms + 1:
+            return
+        if self.settings["audio"]:
+            # Without word timestamps, only fully played synthesis rounds are
+            # confirmed. Never guess a spoken prefix from a duration ratio.
+            self.turn_confirmed += self.round_text
+        self.round_complete = False
+        if self.turn_final:
+            self.settle_turn("completed")
+
     def busy(self):
         return bool((self.task and not self.task.done()) or self.pending_tools or self.audio_pending_ms > self.played_ms + 40)
 
@@ -303,10 +365,8 @@ class Session:
         if self.tool_timer:
             self.tool_timer.cancel()
             self.tool_timer = None
-        # Remove an unfinished tool-call transaction from LLM history.
-        if self.pending_tools:
-            cut = next((i for i in range(len(self.history)-1, -1, -1) if self.history[i].get("tool_calls")), len(self.history))
-            self.history = self.history[:cut]
+        self.confirm_playback()
+        self.settle_turn("cancelled")
         self.pending_tools.clear()
         self.audio_pending_ms = self.played_ms = 0
         self.rid = None
@@ -434,7 +494,7 @@ class Session:
                     j = await self.h.post(ROUTER + "/chat/completions", headers=HEADERS,
                         timeout=C["response_judge"]["timeout_ms"]/1000,
                         json={"model": C["response_judge"]["model"],
-                              "messages": judge_messages(C["response_judge"]["system_prompt"], self.history, text),
+                              "messages": judge_messages(C["response_judge"]["system_prompt"], self.history + ([self.turn[0], {"role": "assistant", "content": self.turn_visible}] if self.turn and self.turn_visible else []), text),
                               "temperature": 0, "top_p": 1, "max_tokens": 1, "chat_template_kwargs": {"enable_thinking": False}})
                     j.raise_for_status()
                     yes = judge_label(j.json()["choices"][0]["message"]["content"]) == "YES"
@@ -451,8 +511,7 @@ class Session:
             if not yes:
                 await self.emit("response.listen", item_id=item)
                 return
-            self.history.append({"role": "user", "content": text})
-            self.tool_round = 0
+            self.begin_turn(text)
             self.start_reply(item)
         except asyncio.CancelledError:
             if announced:
@@ -564,6 +623,9 @@ class Session:
                     await asyncio.gather(sender, receiver, return_exceptions=True)
 
     async def reply(self, input_item_id=None):
+        self.confirm_playback()
+        self.round_complete = False
+        self.round_text = ""
         rid = self.rid = uid("resp")
         self.audio_pending_ms = self.played_ms = 0
         await self.emit("response.created", response={"id": rid, "status": "in_progress"},
@@ -576,10 +638,13 @@ class Session:
         started = time.monotonic()
         status = "completed"
         try:
-            body = {"model": self.settings["model"], "messages": [{"role": "system", "content": self.settings["prompt"]}] + self.history,
+            body = {"model": self.settings["model"], "messages": [{"role": "system", "content": self.settings["prompt"]}] + self.history + self.turn,
                     "stream": True, **self.settings["llm_params"]}
             if self.settings["tools"] and self.tool_round < C["tools"]["max_rounds"]:
                 body.update(tools=self.settings["tools"], tool_choice="auto")
+            self.debug_llm("request", response_id=rid, base_url=self.settings["llm_url"], body=body)
+            finish_reason = None
+            stream_done = False
             async with self.h.stream("POST", self.settings["llm_url"] + "/chat/completions",
                                      headers=self.settings["llm_headers"], json=body, follow_redirects=False) as r:
                 if r.is_error and not self.settings["llm_router"]:
@@ -590,10 +655,12 @@ class Session:
                         continue
                     data = line[5:].strip()
                     if data == "[DONE]":
+                        stream_done = True
                         break
                     choices = json.loads(data).get("choices", [])
                     if not choices:
                         continue
+                    finish_reason = choices[0].get("finish_reason") or finish_reason
                     delta = choices[0].get("delta") or {}
                     part = delta.get("content") or ""
                     if part:
@@ -601,6 +668,10 @@ class Session:
                             await self.metric("llm_ttft", started, response_id=rid)
                         text += part
                         await self.emit("response.output_text.delta", response_id=rid, delta=part)
+                        self.turn_visible += part
+                        self.round_text += part
+                        if not self.settings["audio"]:
+                            self.turn_confirmed += part
                         if worker:
                             if worker.done():
                                 await worker
@@ -615,6 +686,10 @@ class Session:
                             call["id"] = tc["id"]
                         for k in ("name", "arguments"):
                             call["function"][k] += (tc.get("function") or {}).get(k) or ""
+            if not stream_done and not finish_reason:
+                raise RuntimeError("LLM stream ended without completion")
+            if not text.strip() and not calls:
+                raise RuntimeError("LLM returned no answer or tool call")
             if worker:
                 sentences, tts_pending = take_sentences(tts_pending, final=True)
                 for sentence in sentences:
@@ -626,19 +701,26 @@ class Session:
                 allowed = {t["function"]["name"] for t in self.settings["tools"]}
                 if any(not c["id"] or c["function"]["name"] not in allowed for c in ordered):
                     raise ValueError("Invalid or unregistered tool call")
-                self.history.append({"role": "assistant", "content": text or None, "tool_calls": ordered})
+                self.turn.append({"role": "assistant", "content": text or None, "tool_calls": ordered})
+                self.round_complete = True
+                self.confirm_playback()
                 self.pending_tools = {c["id"]: None for c in ordered}
                 for c in ordered:
                     await self.emit("response.output_item.done", response_id=rid,
                                     item={"type": "function_call", "call_id": c["id"], **c["function"]})
                 self.tool_timer = asyncio.create_task(self.expire_tools(rid))
             else:
-                self.history.append({"role": "assistant", "content": text})
+                self.turn.append({"role": "assistant", "content": text})
+                self.turn_final = self.round_complete = True
+                self.confirm_playback()
+            self.debug_llm("result", response_id=rid, finish_reason=finish_reason, text=text, tool_calls=list(calls.values()))
             await self.metric("llm_total_with_tts", started, response_id=rid)
         except asyncio.CancelledError:
             raise
         except Exception as e:
             status = "failed"
+            self.settle_turn("failed")
+            self.pending_tools.clear()
             detail = str(e)
             for secret in (self.settings.get("llm_key"), KEY):
                 if secret:
@@ -712,7 +794,8 @@ class Session:
                 if self.tool_timer:
                     self.tool_timer.cancel()
                 for cid, result in self.pending_tools.items():
-                    self.history.append({"role": "tool", "tool_call_id": cid, "content": result})
+                    self.turn.append({"role": "tool", "tool_call_id": cid, "content": result})
+                self.confirm_playback()
                 self.pending_tools.clear()
                 self.tool_round += 1
             elif self.pending_text is not None:
@@ -722,8 +805,7 @@ class Session:
                     raise ValueError("Wait for the active voice or response turn")
                 # Explicit user text is already addressed to the assistant: no VAD,
                 # ASR, Smart Turn or Response Judge on this path.
-                self.history.append({"role": "user", "content": text})
-                self.tool_round = 0
+                self.begin_turn(text)
                 self.start_reply(item_id)
                 return True
             else:
@@ -732,6 +814,7 @@ class Session:
         elif t == "playback.ack":
             if e.get("response_id") == self.rid:
                 self.played_ms = max(self.played_ms, min(self.audio_pending_ms, float(e.get("played_ms", 0))))
+                self.confirm_playback()
         elif t in ("response.cancel", "output_audio_buffer.clear"):
             self.pending_text = None
             await self.cancel_reply("manual_stop")
